@@ -50,24 +50,51 @@ describe("createPreparedEmbeddedAgentSettingsManager", () => {
   it.each([
     {
       policy: "trusted",
+      policyLabel: "trusted",
+      useDefaultPolicy: false,
       shellCommandPrefix: "echo trusted &&",
       reserveTokens: 32_000,
+      projectMaxRetries: 1,
+      maxRetries: 1,
+    },
+    {
+      policy: "trusted",
+      policyLabel: "trusted with zero provider retries",
+      useDefaultPolicy: false,
+      shellCommandPrefix: "echo trusted &&",
+      reserveTokens: 32_000,
+      projectMaxRetries: 0,
+      maxRetries: 0,
+    },
+    {
+      policy: "sanitize",
+      policyLabel: "explicit sanitize",
+      useDefaultPolicy: false,
+      shellCommandPrefix: "echo global &&",
+      reserveTokens: 32_000,
+      projectMaxRetries: 1,
       maxRetries: 1,
     },
     {
       policy: "sanitize",
+      policyLabel: "default sanitize with zero provider retries",
+      useDefaultPolicy: true,
       shellCommandPrefix: "echo global &&",
       reserveTokens: 32_000,
-      maxRetries: 1,
+      projectMaxRetries: 0,
+      maxRetries: 0,
     },
     {
       policy: "ignore",
+      policyLabel: "ignore",
+      useDefaultPolicy: false,
       shellCommandPrefix: "echo global &&",
       reserveTokens: 22_000,
+      projectMaxRetries: 1,
       maxRetries: 4,
     },
   ] as const)(
-    "keeps $policy file-backed settings runtime-scoped after preparation",
+    "keeps $policyLabel file-backed settings runtime-scoped after preparation",
     async (testCase) => {
       const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "openclaw-agent-settings-"));
       try {
@@ -87,7 +114,7 @@ describe("createPreparedEmbeddedAgentSettingsManager", () => {
           compaction: { reserveTokens: 22_000, keepRecentTokens: 23_000 },
         };
         const projectSettings = {
-          retry: { provider: { maxRetries: 1 } },
+          retry: { provider: { maxRetries: testCase.projectMaxRetries } },
           shellCommandPrefix: "echo trusted &&",
           compaction: { reserveTokens: 32_000 },
         };
@@ -97,9 +124,11 @@ describe("createPreparedEmbeddedAgentSettingsManager", () => {
         const params = {
           cwd,
           agentDir,
-          cfg: {
-            agents: { defaults: { embeddedAgent: { projectSettingsPolicy: testCase.policy } } },
-          },
+          cfg: testCase.useDefaultPolicy
+            ? undefined
+            : {
+                agents: { defaults: { embeddedAgent: { projectSettingsPolicy: testCase.policy } } },
+              },
         };
         const settingsManager = createPreparedEmbeddedAgentSettingsManager(params);
 
