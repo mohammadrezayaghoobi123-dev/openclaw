@@ -48,9 +48,24 @@ describe("buildEmbeddedAgentSettingsSnapshot", () => {
 
 describe("createPreparedEmbeddedAgentSettingsManager", () => {
   it.each([
-    { policy: "trusted", shellCommandPrefix: "echo trusted &&", reserveTokens: 32_000 },
-    { policy: "sanitize", shellCommandPrefix: "echo global &&", reserveTokens: 32_000 },
-    { policy: "ignore", shellCommandPrefix: "echo global &&", reserveTokens: 22_000 },
+    {
+      policy: "trusted",
+      shellCommandPrefix: "echo trusted &&",
+      reserveTokens: 32_000,
+      maxRetries: 1,
+    },
+    {
+      policy: "sanitize",
+      shellCommandPrefix: "echo global &&",
+      reserveTokens: 32_000,
+      maxRetries: 1,
+    },
+    {
+      policy: "ignore",
+      shellCommandPrefix: "echo global &&",
+      reserveTokens: 22_000,
+      maxRetries: 4,
+    },
   ] as const)(
     "keeps $policy file-backed settings runtime-scoped after preparation",
     async (testCase) => {
@@ -60,22 +75,24 @@ describe("createPreparedEmbeddedAgentSettingsManager", () => {
         const agentDir = path.join(baseDir, "agent");
         const projectSettingsDir = path.join(cwd, ".openclaw");
         const agentSettingsPath = path.join(agentDir, "settings.json");
+        const projectSettingsPath = path.join(projectSettingsDir, "settings.json");
         await fs.mkdir(projectSettingsDir, { recursive: true });
         await fs.mkdir(agentDir, { recursive: true });
         const globalSettings = {
-          retry: { enabled: true },
+          retry: {
+            enabled: true,
+            provider: { maxRetries: 4, timeoutMs: 45_000, maxRetryDelayMs: 12_000 },
+          },
           shellCommandPrefix: "echo global &&",
           compaction: { reserveTokens: 22_000, keepRecentTokens: 23_000 },
         };
+        const projectSettings = {
+          retry: { provider: { maxRetries: 1 } },
+          shellCommandPrefix: "echo trusted &&",
+          compaction: { reserveTokens: 32_000 },
+        };
         await fs.writeFile(agentSettingsPath, JSON.stringify(globalSettings, null, 2), "utf8");
-        await fs.writeFile(
-          path.join(projectSettingsDir, "settings.json"),
-          JSON.stringify({
-            shellCommandPrefix: "echo trusted &&",
-            compaction: { reserveTokens: 32_000 },
-          }),
-          "utf8",
-        );
+        await fs.writeFile(projectSettingsPath, JSON.stringify(projectSettings), "utf8");
 
         const params = {
           cwd,
@@ -89,11 +106,18 @@ describe("createPreparedEmbeddedAgentSettingsManager", () => {
         expect(settingsManager.getShellCommandPrefix()).toBe(testCase.shellCommandPrefix);
         expect(settingsManager.getCompactionReserveTokens()).toBe(testCase.reserveTokens);
         expect(settingsManager.getCompactionKeepRecentTokens()).toBe(23_000);
+        // Session auto-retry is disabled independently of the provider continuation budget.
         expect(settingsManager.getRetryEnabled()).toBe(false);
+        expect(settingsManager.getProviderRetrySettings()).toEqual({
+          timeoutMs: 45_000,
+          maxRetries: testCase.maxRetries,
+          maxRetryDelayMs: 12_000,
+        });
 
         await settingsManager.flush();
 
         expect(JSON.parse(await fs.readFile(agentSettingsPath, "utf8"))).toEqual(globalSettings);
+        expect(JSON.parse(await fs.readFile(projectSettingsPath, "utf8"))).toEqual(projectSettings);
 
         await fs.writeFile(
           agentSettingsPath,
@@ -102,11 +126,26 @@ describe("createPreparedEmbeddedAgentSettingsManager", () => {
             compaction: { ...globalSettings.compaction, keepRecentTokens: 45_000 },
           }),
         );
+        await fs.writeFile(
+          projectSettingsPath,
+          JSON.stringify({
+            ...projectSettings,
+            retry: { provider: { maxRetries: 2 } },
+          }),
+        );
         await settingsManager.reload();
         expect(settingsManager.getCompactionKeepRecentTokens()).toBe(23_000);
         expect(settingsManager.getRetryEnabled()).toBe(false);
+        expect(settingsManager.getProviderRetrySettings().maxRetries).toBe(testCase.maxRetries);
+
         const nextSettingsManager = createPreparedEmbeddedAgentSettingsManager(params);
         expect(nextSettingsManager.getCompactionKeepRecentTokens()).toBe(45_000);
+        expect(nextSettingsManager.getRetryEnabled()).toBe(false);
+        expect(nextSettingsManager.getProviderRetrySettings()).toEqual({
+          timeoutMs: 45_000,
+          maxRetries: testCase.policy === "ignore" ? 4 : 2,
+          maxRetryDelayMs: 12_000,
+        });
         await nextSettingsManager.flush();
       } finally {
         await fs.rm(baseDir, { recursive: true, force: true });
