@@ -143,6 +143,68 @@ it.each([undefined, 0, 4])("projects only the explicit count %s", async (maxRetr
   });
 });
 
+const providerRetryPolicyCases = [
+  { label: "trusted project override", policy: "trusted", projectMaxRetries: 1, expected: 1 },
+  { label: "trusted explicit zero", policy: "trusted", projectMaxRetries: 0, expected: 0 },
+  { label: "sanitize project override", policy: "sanitize", projectMaxRetries: 1, expected: 1 },
+  { label: "default sanitize explicit zero", policy: undefined, projectMaxRetries: 0, expected: 0 },
+  { label: "ignore uses global provider budget", policy: "ignore", projectMaxRetries: 1, expected: 4 },
+] as const;
+
+it.each(providerRetryPolicyCases)(
+  "applies provider retry budget under $label policy and freezes the prepared snapshot",
+  async ({ policy, projectMaxRetries, expected }) => {
+    await using params = await createSettingsWorkspace();
+    const globalSettings = {
+      retry: {
+        enabled: true,
+        provider: { maxRetries: 4, timeoutMs: 45_000, maxRetryDelayMs: 12_000 },
+      },
+      shellCommandPrefix: "echo global &&",
+      compaction: { reserveTokens: 22_000, keepRecentTokens: 23_000 },
+    };
+    const projectSettings = {
+      retry: { provider: { maxRetries: projectMaxRetries } },
+      shellCommandPrefix: "echo project &&",
+      compaction: { reserveTokens: 32_000 },
+    };
+    await writeJson(params.globalPath, globalSettings);
+    await writeJson(params.projectPath, projectSettings);
+
+    const cfg: OpenClawConfig = policy
+      ? { agents: { defaults: { embeddedAgent: { projectSettingsPolicy: policy } } } }
+      : {};
+    const input = { ...params, cfg };
+
+    expect(prepareAgentProviderRetryCount(input)).toBe(expected);
+    const prepared = prepare(input);
+    expect(prepared.getProviderRetrySettings()).toEqual({
+      maxRetries: expected,
+      timeoutMs: 45_000,
+      maxRetryDelayMs: 12_000,
+    });
+    expect(prepared.getRetryEnabled()).toBe(false);
+    expect(prepared.getGlobalSettings().shellCommandPrefix).toBe(
+      policy === "trusted" ? "echo project &&" : "echo global &&",
+    );
+
+    await writeJson(params.projectPath, {
+      ...projectSettings,
+      retry: { provider: { maxRetries: 2 } },
+    });
+    expect(prepared.getProviderRetrySettings().maxRetries).toBe(expected);
+
+    clearPreparedEmbeddedAgentSettings([params.sessionId]);
+    const refreshedExpected = policy === "ignore" ? 4 : 2;
+    expect(prepareAgentProviderRetryCount(input)).toBe(refreshedExpected);
+    expect(prepare(input).getProviderRetrySettings()).toEqual({
+      maxRetries: refreshedExpected,
+      timeoutMs: 45_000,
+      maxRetryDelayMs: 12_000,
+    });
+  },
+);
+
 it("does not admit embedded retired settings, compaction or delay policy into native setup", async () => {
   await using params = await createSettingsWorkspace();
   await writeJson(params.globalPath, {
