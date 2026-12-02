@@ -1,11 +1,46 @@
 import path from "node:path";
 import { runInNewContext } from "node:vm";
 import { expect, it } from "vitest";
+import { classifyWorkerRequest } from "../../infra/sqlite-worker-request-class.js";
 import { execNodeEvalSync } from "../../test-utils/node-process.js";
 import { cloneEnvWithPlatformSemantics } from "../config-env-vars.js";
 import { createSessionHistoryWorkerReaders } from "./session-transcript-worker-readers.js";
 import { createSessionHistoryWorkerRequestStub } from "./session-transcript-worker-readers.test-support.js";
+import type { SessionHistoryWorkerDatabase } from "./session-transcript-worker.types.js";
 import type { InternalSessionEntry } from "./types.js";
+
+it("labels lifecycle artifact planning for worker timing diagnostics", async () => {
+  const signal = new AbortController().signal;
+  let diagnosticOperation: string | undefined;
+  const readers = createSessionHistoryWorkerReaders(async (
+    prepare,
+    _inputBytes,
+    receive,
+    receivedSignal,
+    _onRequest,
+    options,
+  ) => {
+    expect(prepare()).toMatchObject({ kind: "lifecycle-artifact-plan" });
+    expect(receivedSignal).toBe(signal);
+    diagnosticOperation = options?.diagnosticOperation;
+    return receive({
+      kind: "lifecycle-artifact-plan",
+      plan: { entries: [], deletePlans: [] },
+      diagnostics: {},
+    });
+  });
+
+  const result = readers.readLifecycleArtifactPlan(
+    {} as Parameters<SessionHistoryWorkerDatabase["readLifecycleArtifactPlan"]>[0],
+    signal,
+  );
+  await expect(result).resolves.toMatchObject({
+    kind: "lifecycle-artifact-plan",
+    plan: { entries: [], deletePlans: [] },
+  });
+  expect(diagnosticOperation).toBe("session.lifecycle.artifacts-prepare");
+  expect(classifyWorkerRequest(diagnosticOperation)).toBe("session_lifecycle_artifacts_prepare");
+});
 
 const storageStateDir = path.resolve("synthetic-worker-state");
 const storagePath = path.join(storageStateDir, "agents", "main", "agent.sqlite");
