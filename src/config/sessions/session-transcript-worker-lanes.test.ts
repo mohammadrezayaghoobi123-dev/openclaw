@@ -53,6 +53,29 @@ function input() {
   };
 }
 
+it("forwards lifecycle artifact diagnostic labels into the worker task pool", async () => {
+  const request = input();
+  observed.run.mockResolvedValue({
+    ok: true,
+    value: {
+      kind: "lifecycle-artifact-plan",
+      plan: { entries: [], deletePlans: [] },
+      diagnostics: {},
+    },
+  });
+
+  await withSessionHistoryWorkerDatabase(request.database, (owner) =>
+    owner.readLifecycleArtifactPlan({} as never),
+  );
+
+  expect(observed.run).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "lifecycle-artifact-plan" }),
+    expect.objectContaining({
+      diagnosticOperation: "session.lifecycle.artifacts-prepare",
+    }),
+  );
+});
+
 const prewarmed = { ok: true as const, value: { kind: "prewarm" as const } };
 const absent = { ok: true as const, value: false };
 

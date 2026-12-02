@@ -330,6 +330,7 @@ const projectionModuleSuffixes = [
 ];
 
 const requestPrefixes = [
+  ["session.lifecycle.artifacts-prepare", "session_lifecycle_artifacts_prepare"],
   ["pluginState.", "plugin_state"],
   ["session.history.", "transcript_read"],
   ["trajectory.", "transcripts"],

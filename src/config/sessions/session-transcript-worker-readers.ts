@@ -213,10 +213,20 @@ const readers: Readers & ThisType<ReaderContext> = {
     (input) => ({ kind: "session-pending-archives", ...input }),
     (value) => value.pending,
   ),
-  readLifecycleArtifactPlan: reader(
-    (input) => ({ kind: "lifecycle-artifact-plan", ...input }),
-    (value) => value,
-  ),
+  readLifecycleArtifactPlan: (input, signal) =>
+    runRequest(
+      () => ({ kind: "lifecycle-artifact-plan", ...input }),
+      JSON.stringify(input).length * 2,
+      (value) => {
+        if (value.kind !== "lifecycle-artifact-plan") {
+          throw new Error("Unexpected lifecycle artifact plan response");
+        }
+        return value;
+      },
+      signal,
+      undefined,
+      { diagnosticOperation: "session.lifecycle.artifacts-prepare" },
+    ),
   readTranscriptStatsBatch: reader(
     (input) => ({ kind: "transcript-stats-batch", ...input }),
     (value) => value.stats,
