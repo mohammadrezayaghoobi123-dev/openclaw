@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
+import { withRuntimePreload } from "../../test/helpers/runtime-preload.js";
 import { useAutoCleanupTempDirTracker } from "../../test/helpers/temp-dir.js";
 import { parseUpdateRecoveryBackupManifest } from "../commands/backup-verify-manifest.js";
 import type { DoctorMaintenanceParams } from "../commands/doctor-maintenance-types.js";
@@ -22,6 +23,7 @@ import * as discoveryWorker from "./update-candidate-state.inspection.js";
 import { resolveUpdateCaptureRoot } from "./update-capture-paths.js";
 import { resolveManagedUpdateLeaseDatabasePath } from "./update-managed-service-handoff-lease.js";
 import * as backupReader from "./update-recovery-backup-reader.js";
+import { UPDATE_STATE_INSPECTION_PROGRESS_PREFIX } from "./update-state-inspection-protocol.js";
 import { captureRetainedNativeWorkerSource } from "./worker-native-lifecycle.js";
 
 const dirs = useAutoCleanupTempDirTracker((cleanup) =>
@@ -63,7 +65,6 @@ async function fixture() {
     OPENCLAW_UPDATE_IN_PROGRESS: undefined,
     OPENCLAW_UPDATE_RUN_ID: undefined,
     OPENCLAW_SERVICE_REPAIR_POLICY: "external",
-    OPENCLAW_IMAGE_ACTIVATION_CAPTURE_MARKER: undefined,
   };
   for (const [key, value] of Object.entries(fixtureEnv)) {
     vi.stubEnv(key, value);
@@ -94,7 +95,6 @@ async function fixture() {
         fullIntegrityCheck,
         root,
         env,
-        runtime,
         signal,
         assertCurrent: getOpenClawDatabaseMaintenanceScope()!.assertAdmission,
       });
@@ -196,6 +196,69 @@ it("rejects an ineligible retained capture before verifying its payloads", async
     verifyPayloads,
     "an ineligible capture must stream zero payload hashes",
   ).not.toHaveBeenCalled();
+});
+
+it("rejects a changed database before hashing retained payloads or imaging current databases", async () => {
+  const f = await fixture();
+  const file = path.join(f.plugin, "plugin.sqlite");
+  {
+    using db = new DatabaseSync(file);
+    db.exec(
+      "PRAGMA journal_mode=WAL; CREATE TABLE payload(value TEXT); INSERT INTO payload VALUES('retained')",
+    );
+  }
+  const originals = await f.capture();
+  expect(await f.capture(), "an unchanged WAL-mode database is still reused").toEqual(originals);
+  const verifyPayloads = vi.spyOn(backupReader, "withVerifiedUpdateRecoveryBackup");
+  const imageDatabases = vi.spyOn(discoveryWorker, "runUpdateStateInspectionWorker");
+  const expectNoComparison = (reason: string) => {
+    expect(verifyPayloads, `${reason}: zero payload hashes`).not.toHaveBeenCalled();
+    expect(imageDatabases, `${reason}: no database image`).not.toHaveBeenCalled();
+  };
+  {
+    // A Gateway writing between Doctor runs typically adds pages.
+    using db = new DatabaseSync(file);
+    db.exec("INSERT INTO payload VALUES(zeroblob(65536))");
+  }
+  expect(await f.reuse(), "grown database").toBeUndefined();
+  expectNoComparison("grown database");
+
+  const fresh = await f.capture();
+  expect(fresh).toHaveLength(2);
+  expect(fresh).toEqual(expect.arrayContaining(originals));
+  expect(await f.capture(), "the fresh capture is reusable while unchanged").toEqual(fresh);
+  const { payloadPath } = await f.capturedFile(file, true);
+  {
+    // A database at its steady size: rows change in place, as a lease renewal does.
+    using db = new DatabaseSync(file);
+    db.exec("UPDATE payload SET value = 'replaced' WHERE value = 'retained'");
+  }
+  expect((await fs.stat(file)).size).toBe((await fs.stat(payloadPath)).size);
+  verifyPayloads.mockClear();
+  imageDatabases.mockClear();
+  expect(await f.reuse(), "same-size change").toBeUndefined();
+  expectNoComparison("same-size page change");
+});
+
+it("leaves FULL auto-vacuum databases to the full comparison", async () => {
+  const f = await fixture();
+  const file = path.join(f.plugin, "plugin.sqlite");
+  {
+    // Journal normalization may rewrite pages here, so page equality proves nothing.
+    using db = new DatabaseSync(file);
+    db.exec(
+      "PRAGMA auto_vacuum=FULL; CREATE TABLE payload(value TEXT); INSERT INTO payload VALUES('retained')",
+    );
+  }
+  const originals = await f.capture();
+  expect(await f.capture(), "an unchanged FULL auto-vacuum database is reused").toEqual(originals);
+  {
+    using db = new DatabaseSync(file);
+    db.exec("UPDATE payload SET value = 'replaced'");
+  }
+  const verifyPayloads = vi.spyOn(backupReader, "withVerifiedUpdateRecoveryBackup");
+  expect(await f.reuse(), "same-size change").toBeUndefined();
+  expect(verifyPayloads, "only the full comparison decides").toHaveBeenCalled();
 });
 
 it("rediscovers files, declared paths, config includes, links, permissions, and new agent databases", async () => {
@@ -362,15 +425,51 @@ it.each(["selection", "discovery", "comparison"] as const)(
         return pending;
       });
     } else {
+      const preload = path.join(f.root, "interrupt-snapshot-allocation.mjs");
+      if (phase === "discovery") {
+        // Stop the real child between mkdir and native-token creation, rather than
+        // depending on signal delivery racing those adjacent filesystem calls.
+        await fs.writeFile(
+          preload,
+          `import fs from "node:fs";
+           import path from "node:path";
+           const allocated = (directory) => {
+             if (path.dirname(directory) !== process.env.XDG_CACHE_HOME ||
+                 !path.basename(directory).startsWith("openclaw-sqlite-readonly-v2-")) return;
+             fs.writeSync(2, ${JSON.stringify(UPDATE_STATE_INSPECTION_PROGRESS_PREFIX)} +
+               JSON.stringify({phase: "snapshot directory allocated", path: ${JSON.stringify(shared)}}) + "\\n");
+             Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+           };
+           const mkdtemp = fs.mkdtempSync;
+           fs.mkdtempSync = (...args) => {
+             const directory = mkdtemp(...args);
+             allocated(directory);
+             return directory;
+           };
+           const mkdir = fs.mkdirSync;
+           fs.mkdirSync = (...args) => {
+             const result = mkdir(...args);
+             allocated(String(args[0]));
+             return result;
+           };`,
+        );
+      }
       const runWorker = discoveryWorker.runUpdateStateInspectionWorker;
       // Cancel the real child at progress, without replacing its work or settlement.
       vi.spyOn(discoveryWorker, "runUpdateStateInspectionWorker").mockImplementation((params) =>
         runWorker({
           ...params,
+          ...(phase === "discovery"
+            ? { sourceEnv: withRuntimePreload(params.sourceEnv, preload) }
+            : {}),
           onProgress: (progress) => {
             params.onProgress?.(progress);
             const mode = phase === "comparison" ? "database-backup" : "discover";
-            if (params.input.mode === mode && progress.path === shared) {
+            if (
+              params.input.mode === mode &&
+              progress.path === shared &&
+              (phase !== "discovery" || progress.phase === "snapshot directory allocated")
+            ) {
               staging = params.stagingRoot;
               controller.abort(cancellation);
             }

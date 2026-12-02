@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
+import { GATEWAY_RESTART_RESUME_TEXT } from "openclaw/plugin-sdk/qa-runtime";
 import { asNullableRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { escapeRegExp } from "openclaw/plugin-sdk/text-utility-runtime";
 import { readRequestBodyWithLimit } from "openclaw/plugin-sdk/webhook-ingress";
 import type { MockProviderVariant } from "../shared/mock-provider-variant.js";
 import type { QaMockRequestSnapshot } from "../shared/types.js";
@@ -349,6 +351,8 @@ export const QA_IMAGE_GENERATION_PROMPT_RE =
 export const QA_REASONING_ONLY_RETRY_NEEDLE =
   "Continue from the current conversation and answer the user's request now";
 export const QA_EMPTY_RESPONSE_RETRY_NEEDLE = "Continue from the current state";
+export const QA_PLAN_COMPLETION_CHECK_PROMPT =
+  "This run’s latest successfully saved plan still has unfinished steps. Before ending, check whether those steps remain required and authorized under the latest user instructions. Continue feasible work from the current transcript; do not repeat completed actions, and reconcile uncertain effects before retrying. If work is complete, reconcile the plan. If user input, approval, an external dependency, or an explicit pause prevents further work, report that concrete limitation; if your previous reply already reported it, end with only NO_REPLY. Do not invent completion or new authority.";
 export const QA_SETTLED_TOOL_TERMINAL_CONTINUATION_NEEDLE =
   "Do not repeat completed tool calls or restart from scratch. Do not call tools in this step.";
 export const QA_SKILL_WORKSHOP_GIF_PROMPT_RE =
@@ -359,8 +363,10 @@ export const QA_TOOL_SEARCH_PROMPT_RE = /tool search qa check/i;
 export const QA_TOOL_SEARCH_FAILURE_PROMPT_RE = /tool search qa failure/i;
 export const QA_MCP_CODE_MODE_PROMPT_RE = /mcp code mode qa check/i;
 export const QA_RESTART_CODE_MODE_WAIT_PROMPT_RE = /code mode restart wait qa check/i;
-export const QA_RESTART_RESUME_PROMPT_RE =
-  /The Gateway restarted while you were working\. Resume your work:/u;
+export const QA_RESTART_RESUME_PROMPT_RE = new RegExp(
+  escapeRegExp(GATEWAY_RESTART_RESUME_TEXT),
+  "u",
+);
 const QA_AUDIO_TRANSCRIPTION_TEXT =
   "Reply with only this exact marker: WHATSAPP_QA_AUDIO_TRANSCRIPT_OK";
 const QA_GROUP_AUDIO_TRANSCRIPTION_TEXT =

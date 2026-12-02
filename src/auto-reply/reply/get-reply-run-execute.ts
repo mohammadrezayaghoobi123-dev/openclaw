@@ -52,10 +52,14 @@ import {
   suppressUnresolvedPromptMedia,
   updateRoomEventAmbientTranscriptWatermark,
 } from "./get-reply-run-helpers.js";
-import { createReplyCronAuthorityFactory } from "./get-reply-run.cron-requester.js";
+import {
+  createReplyCronAuthorityFactory,
+  logReplyCronOwnerWithoutAuthority,
+} from "./get-reply-run.cron-requester.js";
 import { hasInboundAudio } from "./inbound-media.js";
 import { normalizeMessageTimestampMs } from "./message-timestamp.js";
 import { resolveOriginMessageProvider } from "./origin-routing.js";
+import { replyCallbackCustody } from "./reply-callback-custody.js";
 import { resolveReplySteeringIntent } from "./reply-steering-intent.js";
 import { resolveReplyToMode } from "./reply-threading.js";
 import { resolveInboundReplyToolAuthorityOverlay } from "./reply-tool-authority-inbound.js";
@@ -397,7 +401,11 @@ export async function executePreparedReplyRun(
     InternalTurnSource: ctx.InternalTurnSource ?? sessionCtx.InternalTurnSource,
     InputProvenance: inputProvenance,
   });
-  const channelOwnerAuthority = getCommandOwnerAuthority(sessionCtx);
+  const channelOwnerAuthority = getCommandOwnerAuthority(ctx);
+  const senderIsOwner =
+    providedReplyOperation && channelOwnerAuthority
+      ? channelOwnerAuthority.isCurrent()
+      : command.senderIsOwner;
   const authorityRunId =
     freshChannelCronAuthorityTurn && command.senderIsOwner
       ? (opts?.runId ?? crypto.randomUUID())
@@ -411,6 +419,15 @@ export async function executePreparedReplyRun(
           accountId: ctx.AccountId ?? sessionCtx.AccountId,
         })
       : undefined;
+  if (authorityRunId && !inheritedCronCreatorAuthorityCapability && !createChannelCronAuthority) {
+    logReplyCronOwnerWithoutAuthority(sessionCtx, {
+      channel: messageProvider,
+      accountId: ctx.AccountId ?? sessionCtx.AccountId,
+    });
+  }
+  const replyThreading = isBareSessionReset
+    ? { ...sessionCtx.ReplyThreading, implicitCurrentMessage: "deny" as const }
+    : sessionCtx.ReplyThreading;
   const followupRun = {
     createChannelCronAuthority,
     prompt: queuedBody,
@@ -434,6 +451,8 @@ export async function executePreparedReplyRun(
     explicitSkillSelections: params.explicitSkillSelections,
     ...(queuedFollowupAbortSignal ? { abortSignal: queuedFollowupAbortSignal } : {}),
     deliveryCorrelations: opts?.queuedDeliveryCorrelations,
+    prepareQueuedOriginReply: opts?.prepareQueuedOriginReply,
+    [replyCallbackCustody]: opts?.[replyCallbackCustody],
     turnAdoptionLifecycle: opts?.turnAdoptionLifecycle,
     runObservers: {
       awaitSessionDiffBaseline: opts?.awaitSessionDiffBaseline,
@@ -474,6 +493,7 @@ export async function executePreparedReplyRun(
     originatingAccountId: replyRoute.accountId,
     originatingThreadId: replyRoute.threadId ?? originatingThreadId,
     originatingReplyToId: promptSessionCtx.ReplyToId,
+    originatingReplyThreading: replyThreading,
     originatingReplyToMode:
       promptSessionCtx.ReplyToMode ??
       resolveReplyToMode(cfg, replyPolicyChannel, replyRoute.accountId, replyRoute.chatType),
@@ -527,10 +547,9 @@ export async function executePreparedReplyRun(
       senderE164: normalizeOptionalString(sessionCtx.SenderE164),
       // Queued system events are prompt content in the same trusted session;
       // they do not rewrite the sender identity used by command/action auth.
-      senderIsOwner: command.senderIsOwner,
+      senderIsOwner,
       gitContributorProfileId: getRequesterProfile(ctx)?.id ?? readSessionInputProfileId(ctx),
-      traceAuthorized:
-        command.senderIsOwner || (ctx.GatewayClientScopes ?? []).includes("operator.admin"),
+      traceAuthorized: senderIsOwner || (ctx.GatewayClientScopes ?? []).includes("operator.admin"),
       traceLevelOverride: params.directives.traceLevel,
       verboseLevelOverride: params.directives.verboseLevel,
       approvalReviewerDeviceId: normalizeOptionalString(ctx.ApprovalReviewerDeviceId),
@@ -643,7 +662,7 @@ export async function executePreparedReplyRun(
     );
   }
   copyChildSessionPublication(sessionCtx, followupRun.run);
-  if (command.senderIsOwner && channelOwnerAuthority) {
+  if (channelOwnerAuthority) {
     bindCommandOwnerAuthority(followupRun.run, channelOwnerAuthority);
   }
   if (sourceReplyDeliveryRuntimeOptions?.sourceReplyDeliveryModeOrigin) {
@@ -657,11 +676,6 @@ export async function executePreparedReplyRun(
     });
     bindSourceReplyDeliveryRuntime(followupRun.run, sourceReplyDeliveryRuntime);
   }
-  const replyThreadingOverride =
-    isBareSessionReset && sessionCtx.ReplyThreading?.implicitCurrentMessage !== "deny"
-      ? { ...sessionCtx.ReplyThreading, implicitCurrentMessage: "deny" as const }
-      : undefined;
-
   const createdCronCreatorAuthorityCapability = authorityRunId
     ? createChannelCronAuthority?.(authorityRunId)
     : undefined;
@@ -700,7 +714,7 @@ export async function executePreparedReplyRun(
       shouldInjectGroupIntro,
       typingMode,
       resetTriggered: effectiveResetTriggered,
-      replyThreadingOverride,
+      replyThreadingOverride: replyThreading,
       replyOperation: providedReplyOperation,
     });
   // The scope surrounds the whole immediate turn, including provider fallbacks.

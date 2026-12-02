@@ -98,8 +98,8 @@ rollback, or upgrade again to recover their handles. No automatic command replay
 
 On Gateway startup the registry consumes these facts through the shared read worker,
 reconciles each recorded unit, and records its real terminal or lost outcome before
-releasing unit metadata. Units use `ExitType=cgroup`, so a root exit with live
-descendants remains a running process. It never restores requester authority; completion is a new
+releasing unit metadata. The outcome is the root command's exit; a unit that still holds
+processes the command left running is released once they end. It never restores requester authority; completion is a new
 system input admitted under the owning session's current principal. Finished rows and
 their logs follow the registry's bounded result retention and explicit removal. A
 session reset invalidates completion eligibility through the recorded session ID.
@@ -317,6 +317,11 @@ Retention remains seven days from creation, capped at 100 entries per profile,
 Restarts preserve retained entries, dismissals, and their original expiry times.
 Loading stored state does not replay browser notifications or scan transcripts
 to reconstruct old mentions.
+
+Concurrent Inbox list requests share one maintenance pass. Dismissals and other
+mutations retain FIFO ordering; a list arriving after a queued mutation joins a
+new read wave. Unchanged reads prepare only their viewer's retained targets, and
+each response checks current access before publication.
 
 ### ACP replay accounting
 

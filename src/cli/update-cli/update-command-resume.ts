@@ -1,4 +1,5 @@
 import { parseStrictPositiveInteger } from "@openclaw/normalization-core/number-coercion";
+import type { DoctorMaintenanceParams } from "../../commands/doctor-maintenance-types.js";
 import { readConfigFileSnapshot } from "../../config/config.js";
 import type { PluginInstallRecord } from "../../config/types.plugins.js";
 import { formatErrorMessage } from "../../infra/errors.js";
@@ -30,6 +31,10 @@ import {
   createManagedUpdateRequesterContinuationAuthority,
   resolveManagedUpdateRequester,
 } from "../../infra/update-requester-authority.js";
+import {
+  hasUnrecordedUpdateRunDriver,
+  recordedUpdateRunDrivers,
+} from "../../infra/update-run-activity.js";
 import { recordPostCoreUpdateEvidence } from "../../infra/update-run-interruption.js";
 import { getUpdateRun, recordUpdateRunStep } from "../../infra/update-run-ledger.js";
 import { loadPluginCohortRecovery } from "../../infra/update-run-recovery-store.js";
@@ -43,6 +48,7 @@ import { withCommandProcessScope } from "../../process/exec-spawn.js";
 import { defaultRuntime } from "../../runtime.js";
 import { isUnfencedUpdateDriver } from "../../state/openclaw-state-schema-publication.js";
 import { VERSION } from "../../version.js";
+import { formatUpdateReportReadHint } from "./report-path.js";
 import { parseUpdateTimeoutMs, readPackageVersion, type UpdateCommandOptions } from "./shared.js";
 import { createUpdateCommandAuthority } from "./update-command-authority.js";
 import {
@@ -187,6 +193,17 @@ export async function resumePostCoreUpdate(params: ResumePostCoreUpdateParams): 
           // Reuse the parent's row without admitting, adopting, or terminalizing another run.
           return await resumePostCoreUpdateInternal({
             ...resumed,
+            ...(legacyPackageBridge &&
+            current &&
+            !recordedUpdateRunDrivers(current).length &&
+            !hasUnrecordedUpdateRunDriver(current)
+              ? {
+                  legacyPostCore: {
+                    createdAtMs: record.createdAtMs,
+                    fence,
+                  },
+                }
+              : {}),
             opts: {
               ...opts,
               run: {
@@ -244,7 +261,10 @@ export async function resumePostCoreUpdate(params: ResumePostCoreUpdateParams): 
 }
 
 async function resumePostCoreUpdateInternal(
-  params: ResumePostCoreUpdateParams & { parentOwnsCompletion: boolean },
+  params: ResumePostCoreUpdateParams & {
+    parentOwnsCompletion: boolean;
+    legacyPostCore?: DoctorMaintenanceParams["legacyPostCore"];
+  },
 ): Promise<{
   pluginUpdate: PostCorePluginUpdateResult;
   result: UpdateRunResult;
@@ -352,6 +372,7 @@ async function resumePostCoreUpdateInternal(
           options: { repair: true, nonInteractive: true, json: params.opts.json },
           runtime: { ...defaultRuntime, log: defaultRuntime.error },
           ...(params.opts.run ? { assertCurrent } : {}),
+          legacyPostCore: params.legacyPostCore,
         });
         // Each fresh Doctor holds its own database fences after admission. Release
         // this scope before unscoped requester policy reads reopen shared state.
@@ -499,6 +520,7 @@ async function resumePostCoreUpdateInternal(
         defaultRuntime.error(
           `Post-plugin Doctor report (update completion pending): ${reportPath}`,
         );
+        defaultRuntime.error(formatUpdateReportReadHint(reportPath));
       }
     } catch (error) {
       defaultRuntime.error(
@@ -580,6 +602,10 @@ export async function convergePostCoreUpdatePlugins(params: {
         workTimeoutMs: parseUpdateTimeoutMs(params.opts.timeout) ?? null,
         pluginInstallRecords,
         assertCurrent,
+        // An unchanged core copies its originals once plugins changed, before records publish.
+        ...(params.opts.run?.captureOriginal
+          ? { beforeRecordPublication: params.opts.run.captureOriginal }
+          : {}),
         // Shipped post-core markers predate cohort capture. A real retained pair
         // still selects its owner; only the originating outer caller requires one.
         ...(params.opts.run?.executorFence &&

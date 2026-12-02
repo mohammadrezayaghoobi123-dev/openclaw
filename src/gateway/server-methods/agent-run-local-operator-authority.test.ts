@@ -102,7 +102,6 @@ function createChatParams(overrides: Partial<ChatParams> = {}): ChatParams {
     hasExplicitOrigin: false,
     hasRestoredCronContinuation: false,
     isIncognito: false,
-    isReconnectResume: false,
     isSystemGenerated: false,
     turnKind: "main",
     isDirectExternalUser: true,
@@ -151,9 +150,7 @@ it.each(["agent", "chat"] as const)(
       await runWithCronCreatorAuthorityCapability(capability, async () => {
         const grant = mintCronCreatorAuthorityGrant(capability);
         invalidateGatewayDeviceRevocation(context, "original-device", "operator");
-        expect(() => consumeCronCreatorAuthorityGrant(grant)).toThrow(
-          "cron authority is no longer active",
-        );
+        expect(() => consumeCronCreatorAuthorityGrant(grant)).toThrow("cron access has ended");
       });
     } finally {
       caller.release();
@@ -162,17 +159,32 @@ it.each(["agent", "chat"] as const)(
   },
 );
 
-it.each([
-  ["Incognito", { isIncognito: true }],
-  ["fresh message after reconnect", { isReconnectResume: true }],
-] as const)("keeps %s dashboard input separate from cron authority", (_label, mode) => {
+it("keeps Incognito dashboard input separate from cron authority", () => {
   const params = createChatParams({
     client: createClient({ isLocalClient: undefined, controlUiAdmin: true }),
-    ...mode,
+    isIncognito: true,
   });
   expect(isDirectGatewayChatUserTurn(params)).toBe(true);
   expect(resolveGatewayChatCronCreatorAuthorityAdmission(params)).toBeUndefined();
   expect(isDirectGatewayChatUserTurn({ ...params, isDirectExternalUser: false })).toBe(false);
+});
+
+it.each([
+  ["channel origin", { hasExplicitOrigin: true }],
+  ["channel ingress", { isDirectExternalUser: false }],
+  ["non-WebChat client", { client: createClient() }],
+  ["supervised child", { isUncontrolledDashboardChild: false }],
+  ["internal input", { isSystemGenerated: true }],
+  ["incognito", { isIncognito: true }],
+] as const)("keeps %s outside the dashboard handoff exception", (_label, overrides) => {
+  const params = createChatParams({
+    spawnedBy: "agent:main:parent",
+    isUncontrolledDashboardChild: true,
+    client: createClient({ authenticatedControlUi: true }),
+    ...overrides,
+  });
+  expect(isDirectGatewayChatUserTurn(params)).toBe(false);
+  expect(resolveGatewayChatCronCreatorAuthorityAdmission(params)).toBeUndefined();
 });
 
 it.each([true, undefined] as const)(
@@ -205,7 +217,6 @@ it.each([true, undefined] as const)(
     client.internal!.authenticatedOperator = undefined;
     expect(admitChat({ client })?.managementEntitlement).toBeUndefined();
     client.internal!.authenticatedOperator = true;
-    expect(admitChat({ client, isReconnectResume: true })).toBeUndefined();
     expect(admitChat({ client, isSystemGenerated: true })).toBeUndefined();
     client.connect.client.mode = "node";
     expect(admitChat({ client })?.managementEntitlement).toBeUndefined();
@@ -236,7 +247,6 @@ it.each(["operator.read", "operator.sessions.write"])(
 
 it.each([
   ["channel-origin turn", { hasExplicitOrigin: true }],
-  ["reconnect", { isReconnectResume: true }],
   ["spawned turn", { spawnedBy: "agent:main:parent" }],
   ["cron continuation", { hasRestoredCronContinuation: true }],
   ["internal entry", { isDirectExternalUser: false }],
@@ -249,7 +259,6 @@ it.each([
 it.each([
   ["internal re-entry", { isDirectExternalUser: false }],
   ["explicit origin", { hasExplicitOrigin: true }],
-  ["reconnect", { isReconnectResume: true }],
   ["system-generated", { isSystemGenerated: true }],
   ["BTW turn", { turnKind: "btw" }],
   ["incognito", { isIncognito: true }],

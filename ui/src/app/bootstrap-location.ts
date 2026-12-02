@@ -42,7 +42,7 @@ import { loadGatewaySessionSelection } from "./settings.ts";
 // candidates remain explicit, even before Gateway hello registers plugin tabs.
 function isPersistedSessionLanding(location: RouteLocation, basePath: string): boolean {
   return (
-    isDefaultChatLanding(location, basePath, routeIdFromPath) &&
+    isDefaultChatLanding(location, basePath) &&
     !/^\/chat\/main\/?$/u.test(location.pathname.slice(basePath.length))
   );
 }
@@ -158,12 +158,33 @@ export function resolveBootstrapModelCatalogTarget(
       ...(target.slugHint ? { slugHint: target.slugHint } : {}),
     };
   }
-  if (isDefaultChatLanding(location, basePath, routeIdFromPath)) {
+  if (isDefaultChatLanding(location, basePath)) {
     const agentId =
       parseAgentSessionKey(selection.sessionKey)?.agentId ?? selection.selectedAgentId;
     return { sessionKey: selection.sessionKey, ...(agentId ? { agentId } : {}) };
   }
   return undefined;
+}
+
+/** Leave same-document links, Gateway handoffs and released session roots to the browser. */
+export function navigateApplicationLink(
+  context: Pick<ApplicationContext, "basePath" | "navigate">,
+  url: URL,
+): boolean {
+  if (
+    url.origin !== location.origin ||
+    (url.pathname === location.pathname && url.search === location.search) ||
+    url.hash.includes("=") ||
+    ["gatewayUrl", "token", "password"].some((key) => url.searchParams.has(key)) ||
+    releasedSessionQuery(url, context.basePath)
+  ) {
+    return false;
+  }
+  const route = routeIdFromPath(url.pathname, context.basePath);
+  if (route) {
+    context.navigate(route, url);
+  }
+  return route !== null;
 }
 
 /** Explicit location parts replace a route's default; Workboard keeps its active board path. */
@@ -205,9 +226,7 @@ export async function isResolvedDefaultLanding(
 ): Promise<boolean> {
   const landing = await resolved;
   const current = history.location();
-  return (
-    isDefaultChatLanding(current, basePath, routeIdFromPath) || sameRouteLocation(current, landing)
-  );
+  return isDefaultChatLanding(current, basePath) || sameRouteLocation(current, landing);
 }
 
 export function createInitialApplicationLocationResolver(params: {

@@ -24,6 +24,7 @@ import {
   createDynamicSessionSourceAssertion,
 } from "../config/sessions/session-source-authority.js";
 import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
+import type { PersistedUserTurnMessage } from "./user-turn-input.types.js";
 import {
   getUserTurnTranscriptAdmissionOwner,
   registerUserTurnTranscriptAdmissionOwner,
@@ -57,7 +58,7 @@ import {
 } from "./user-turn-transcript.persistence.js";
 import type {
   CreateUserTurnTranscriptRecorderParams,
-  PersistedUserTurnMessage,
+  NativeSteerInputIdentity,
   UserTurnTranscriptAdmissionReceipt,
   UserTurnOriginalInputCommit,
   UserTurnTranscriptPersistResult,
@@ -66,11 +67,7 @@ import type {
   UserTurnTranscriptUpdateMode,
 } from "./user-turn-transcript.types.js";
 
-export type {
-  PersistedUserTurnMessage,
-  UserTurnInput,
-  UserTurnTranscriptRecorder,
-} from "./user-turn-transcript.types.js";
+export type { UserTurnTranscriptRecorder } from "./user-turn-transcript.types.js";
 
 export {
   buildLateMediaAttachedProjection,
@@ -296,6 +293,14 @@ export function createUserTurnTranscriptRecorder(
     }
   };
 
+  // Steering resolves its message at enqueue; the target run is stamped on the committed row.
+  const stampSteer = async (runId: string, identity?: NativeSteerInputIdentity) =>
+    admissionReceipt &&
+    confirmPersistedSteerTargetRunId(admissionReceipt, runId, identity).then(
+      (confirmed) => confirmed && refreshAdmission(confirmed.admission, confirmed.message),
+      identity ? undefined : handlePersistenceError,
+    );
+
   const waitForRuntimePersistence = async () => {
     if (runtimePersistencePromise) {
       try {
@@ -314,15 +319,15 @@ export function createUserTurnTranscriptRecorder(
       await selfPersistencePromise;
     }
     assertCurrent();
-    const admission = admissionReceipt;
-    if (blocked || !admission || !admittedMessage) {
+    if (blocked || !admissionReceipt || !admittedMessage) {
       throw new Error("Model prompt projection requires a live, persisted user turn");
     }
     return {
-      admission,
+      admission: admissionReceipt,
       message: admittedMessage,
       text,
       assertCurrent,
+      externalDispatch: sentToProvider && admissionOwner.promptProjection !== "captures",
       assertWritable: () => {
         assertCurrent();
         if (blocked || sentToProvider) {
@@ -418,7 +423,8 @@ export function createUserTurnTranscriptRecorder(
             ...resolvedTarget,
             logicalTurnId,
             message: projectUserTurnRequesterOrigin(candidate, requesterOrigin),
-            sessionTurnMutation: params.sessionTurnMutation,
+            // Rejection records an audit message, not an admitted Goal.
+            sessionTurnMutation: blocked ? undefined : params.sessionTurnMutation,
             expectedSessionId: options.expectedSessionId || resolvedTarget.expectedSessionId,
             sessionLifecyclePatch: options.sessionLifecyclePatch ?? params.sessionLifecyclePatch,
             expectedSessionState: options.expectedSessionState ?? params.expectedSessionState,
@@ -607,33 +613,17 @@ export function createUserTurnTranscriptRecorder(
       resolvedMessagePromise = undefined;
       admissionOwner.invalidateSubmittedText();
     },
-    confirmSteerTargetRunIdForPersistence: async (targetRunId) => {
-      const normalizedTargetRunId = normalizePersistedSteerTargetRunId(targetRunId);
-      if (!normalizedTargetRunId || confirmedSteerTargetRunId === normalizedTargetRunId) {
+    confirmSteerTargetRunIdForPersistence: async (targetRunId, identity) => {
+      const runId = normalizePersistedSteerTargetRunId(targetRunId);
+      if (!runId || (confirmedSteerTargetRunId === runId && !identity)) {
         return;
       }
-      confirmedSteerTargetRunId = normalizedTargetRunId;
+      confirmedSteerTargetRunId = runId;
       message = applyMessageOverrides(message);
       resolvedMessagePromise = undefined;
-
-      const pendingSelfPersistence = selfPersistencePromise;
-      await waitForRuntimePersistence();
-      await pendingSelfPersistence?.catch(() => undefined);
-      if (!admissionReceipt) {
-        return;
-      }
-      try {
-        const confirmed = await confirmPersistedSteerTargetRunId({
-          admission: admissionReceipt,
-          targetRunId: normalizedTargetRunId,
-        });
-        if (!confirmed) {
-          return;
-        }
-        refreshAdmission(confirmed.admission, confirmed.message);
-      } catch (error) {
-        handlePersistenceError(error);
-      }
+      // Before the commit, the runtime commit chain stamps the row; acceptance never waits.
+      // A harness that self-persists only after queueMessage resolves would miss the stamp.
+      await stampSteer(runId, identity);
     },
     getPersistedMessage: () =>
       admittedMessage ?? runtimePersistedMessage ?? persistedResult?.message,
@@ -669,7 +659,15 @@ export function createUserTurnTranscriptRecorder(
         if (persistence?.appended === true) {
           notifyOriginalInputCommitted({ message: persistedMessage, anchor: receipt });
         }
-        void recordAdmission(receipt, persistedMessage, true); // settled by waitForRuntimePersistence
+        // Settled by waitForRuntimePersistence.
+        const admission = recordAdmission(receipt, persistedMessage, true);
+        const runId = confirmedSteerTargetRunId;
+        if (runId) {
+          // The stamp joins the admission write that the turn owner already awaits; it is a
+          // no-op when the committed row already names this run.
+          admissionWrite = admission.then(() => runInDetachedAsyncContext(() => stampSteer(runId)));
+          admissionWrite.catch(() => undefined);
+        }
       }
       if (persistedMessage && persistedResult) {
         persistedResult = {

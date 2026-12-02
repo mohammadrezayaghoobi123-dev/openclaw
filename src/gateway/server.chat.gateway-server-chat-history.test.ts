@@ -145,6 +145,7 @@ describe("gateway server chat", () => {
       await waitForAgentRunDrained("idem-timeout-1");
       testState.agentConfig = undefined;
 
+      mockGetReplyFromConfigOnce(async () => ({ text: "Subagent session reply." }));
       const sessionRes = await sendChat("idem-session-key-1", {
         sessionKey: "agent:main:subagent:abc",
       });
@@ -391,6 +392,7 @@ describe("gateway server chat", () => {
         createGatewayHistoryText("assistant", "real reply", 3),
         textFieldReply("NO_REPLY", 4),
         createGatewayHistoryText("user", "NO_REPLY", 5),
+        createGatewayHistoryText("assistant", "<think>Sent.</think><final>NO_REPLY</final>", 5),
         {
           role: "assistant",
           content: [

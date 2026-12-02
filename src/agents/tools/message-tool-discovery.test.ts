@@ -95,6 +95,14 @@ it.each([
   [{ currentChannelProvider: "telegram", currentChannelId: "channel:agent:main:main" }, false],
   [{ currentChannelProvider: "telegram", currentMessagingTarget: "123" }, true],
   [{ currentChannelProvider: "webchat", agentSessionKey: "agent:main:telegram:direct:123" }, true],
+  [
+    {
+      currentChannelProvider: "webchat",
+      currentChannelId: "agent:main:telegram:group:-100123",
+      agentSessionKey: "agent:main:telegram:group:-100123",
+    },
+    false,
+  ],
 ] as const)("reports source routing for %o", (context, expected) => {
   expect(hasMessageToolSourceConversation(context)).toBe(expected);
 });
@@ -440,6 +448,17 @@ describe("scheduled account discovery", () => {
       });
 
       expect(scoped.actions).toContain("read");
+      expect(
+        Value.Check(scoped.schema, {
+          action: "read",
+          channel: "slack",
+          target: "channel:C123",
+          readAs: "bot",
+        }),
+      ).toBe(true);
+      if (currentChannelProvider === "telegram") {
+        expect(scoped.actions).not.toContain("channel-list");
+      }
       expect(baseline.actions).not.toContain("read");
       expect(scoped.actions).toContain("poll");
       expect(baseline.properties).toHaveProperty("foreignHint");

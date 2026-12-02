@@ -368,6 +368,7 @@ function fetchGithubApi(args) {
       const response = JSON.parse(error.stdout.replace(ansiEscapePattern, ""));
       // gh exits 1 for GraphQL NOT_FOUND as well as real command failures.
       // Only a structured GraphQL error response may reach call-specific admission.
+      // gh prefixes only the first line of a batch of GraphQL error messages.
       if (
         error.status === 1 &&
         !error.signal &&
@@ -383,7 +384,8 @@ function fetchGithubApi(args) {
               response.errors.some(
                 (entry) =>
                   line === "error: GraphQL request failed" ||
-                  (typeof entry.message === "string" && line === "gh: " + entry.message),
+                  (typeof entry.message === "string" &&
+                    (line === entry.message || line === "gh: " + entry.message)),
               ),
           )
       ) {
@@ -1241,7 +1243,7 @@ function canonicalMainCommits(base, mainRef, filters = []) {
     return [];
   }
   const mainCommit = /** @type {string} */ (gitCommit(mainRef, true));
-  const mainBase = git(["merge-base", base, mainCommit]);
+  const mainBase = gitMergeBase(base, mainCommit);
   const records = gitLogRecords([
     "--reverse",
     "--format=%H%x1f%s%x1f%an%x1f%ae%x1f%B%x1e",
@@ -1274,7 +1276,7 @@ function sourceCommits(base, target, mainRef, releaseProvenance = []) {
   if (!gitIsAncestor(base, targetCommit)) {
     fail(`release range base ${base} must be an ancestor of target ${target}`);
   }
-  const mergeBase = git(["merge-base", base, targetCommit]);
+  const mergeBase = gitMergeBase(base, targetCommit);
   const targetTimestamp = Date.parse(git(["show", "-s", "--format=%cI", targetCommit]));
   if (!Number.isFinite(targetTimestamp)) {
     fail(`could not resolve timestamp for release target ${target}`);

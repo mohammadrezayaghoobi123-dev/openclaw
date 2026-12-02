@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createDeferred } from "../../../../test/helpers/promise.js";
-import type { GatewayBrowserClient } from "../../api/gateway.ts";
+import { GatewayRequestError, type GatewayBrowserClient } from "../../api/gateway.ts";
 import type { CronJob, CronJobsListResult } from "../../api/types.ts";
 import { startCronClone } from "../../lib/cron/index.ts";
 import { updateCronRunsFilter } from "../../lib/cron/runs.ts";
@@ -83,7 +83,8 @@ it("allows offline drafting but disables submission without a live connection", 
     page.patchForm({ name: "Offline draft", payloadText: "Review the garden" });
     await page.settle();
     expect(page.cron.cronFieldErrors).toEqual({});
-    expect(page.querySelector<HTMLInputElement>("#cron-name")!.matches(":disabled")).toBe(false);
+    expect(page.querySelector("#cron-name")).toBeNull();
+    expect(page.querySelector<HTMLElement>("#cron-payload-text")!.matches(":disabled")).toBe(false);
     for (const id of ["cron-submit"]) {
       const button = page.querySelector<HTMLButtonElement>(dom.testId(id))!;
       expect(button.disabled, id).toBe(true);
@@ -249,6 +250,47 @@ it.each(["visible", "later page"])("opens linked history for a job on %s", async
   await waitFor(() => expect(dom.callsFor(request, "models.list")).toHaveLength(1));
 });
 
+it("retries the failed history page without replacing runs or starting an automation", async () => {
+  const job = scheduledJob("garden", { name: "Garden inventory" });
+  const older = createDeferred<ReturnType<typeof cronRunsResponse>>();
+  let append = older.promise;
+  const request = cronRpc({
+    "cron.get": () => job,
+    "cron.list": () => harness.cronListResponse([job]),
+    "cron.runs": (params) => {
+      if ((params as { offset: number }).offset === 1) {
+        return append;
+      }
+      return { ...runPage(job.id, 2, "Latest inventory"), hasMore: true, nextOffset: 1 };
+    },
+  });
+  const { page } = mountCronPage(request);
+  page.routeSearch = "?job=garden";
+  await waitFor(() => expect(dom.text(page, ".cron-runs")).toContain("Latest inventory"));
+  getButtonByText(page, "Load more activity").click();
+  await expectRpc(request, "cron.runs", expect.objectContaining({ id: job.id, offset: 1 }));
+  older.reject(
+    new GatewayRequestError({
+      code: "UNAVAILABLE",
+      message: "History temporarily unavailable. Bearer abcdefghijkl",
+    }),
+  );
+  await waitFor(() =>
+    expect(dom.text(page, ".cron-runs [role=alert]") ?? "").toContain("load more"),
+  );
+  const detail = dom.text(page, ".cron-runs details:not([open]) code");
+  expect(detail).toBe("History temporarily unavailable. Bearer [redacted]");
+  append = Promise.resolve(runPage(job.id, 1, "Older inventory"));
+  const failed = dom.callsFor(request, "cron.runs").at(-1);
+  const inventoryReads = dom.callsFor(request, "cron.list").length;
+  getButtonByText(page, "Retry").click();
+  await waitFor(() => expect(dom.text(page, ".cron-runs")).toContain("Older inventory"));
+  expect(dom.text(page, ".cron-runs")).toContain("Latest inventory");
+  expect(dom.callsFor(request, "cron.runs").at(-1)).toEqual(failed);
+  expect(dom.callsFor(request, "cron.list")).toHaveLength(inventoryReads);
+  expect(dom.callsFor(request, "cron.run")).toHaveLength(0);
+});
+
 it.each(["selecting another job", "changing agent scope", "opening another link", "disconnecting"])(
   "ignores a pending job link after %s",
   async (action) => {
@@ -285,6 +327,16 @@ it.each(["selecting another job", "changing agent scope", "opening another link"
     expect(page.cron.cronError).toBeNull();
   },
 );
+
+it("opens an explicitly linked automation directly in its settings", async () => {
+  const job = createCronViewJob("linked-job", { state: {} });
+  const { page } = mountCronPage(cronRpc({ "cron.get": () => job }));
+  page.routeSearch = "?job=linked-job&tab=settings";
+  await waitFor(() => {
+    expect(page.cron.cronEditingJob?.id).toBe(job.id);
+    expect(page.querySelector("#cron-payload-text")).not.toBeNull();
+  });
+});
 
 it("clears a failed job link when opening another link", async () => {
   const job = createCronViewJob("current-job", { state: {} });
@@ -371,22 +423,20 @@ it.each([
     expect(dom.callsFor(request, "models.list")).toHaveLength(0);
     (await dom.waitForElement(page, dom.testId("cron-new-task"))).click();
     await expectRpc(request, "models.list", { agentId: "writer", view: "configured" });
-    await waitFor(() => {
-      expect(page.querySelector("#cron-name")).not.toBeNull();
-      expect(page.querySelector("#cron-payload-text")).not.toBeNull();
-    });
-    dom.fillInput(page, "#cron-name", "Agent-scoped task");
+    await waitFor(() => expect(page.querySelector("#cron-payload-text")).not.toBeNull());
+    // New automations have no name field; the Gateway names them from the prompt.
+    expect(page.querySelector("#cron-name")).toBeNull();
     dom.fillInput(page, "#cron-payload-text", "Run for the selected agent");
     await submitWhenReady(page);
     await expectRpc(
       request,
       "cron.add",
       expect.objectContaining({
-        name: "Agent-scoped task",
         agentId: "writer",
         delivery: { mode: "none" },
       }),
     );
+    expect(dom.callsFor(request, "cron.add")[0]?.[1]).toHaveProperty("name", undefined);
   },
 );
 
@@ -501,6 +551,7 @@ it.each([
   await dom.waitForElement(page, ".cron-job-menu");
   await openCronMenu(page, ".cron-job-menu");
   dom.click(page, '.cron-job-menu [data-value="clone"]');
+  // A copy shows its name field, prefilled from the source.
   await dom.waitForElement(page, "#cron-name");
   expect((page.querySelector("#cron-name") as HTMLInputElement).value).toBe("Daily ping copy");
   if (once) {

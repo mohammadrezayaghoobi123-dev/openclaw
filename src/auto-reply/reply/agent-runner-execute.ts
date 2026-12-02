@@ -74,11 +74,8 @@ export function continueStalledReplyTurn({
   ) {
     return false;
   }
-  try {
-    followupRun.operatorAuthority?.signal?.throwIfAborted();
-    followupRun.operatorAuthority?.assertCurrent();
-  } catch {
-    // Refusing this continuation does not revoke or settle any queued source.
+  // Refusing this continuation does not revoke or settle any queued source.
+  if (followupRun.operatorAuthority?.signal?.aborted) {
     return false;
   }
   const queuedRequest = !guidance && claimNextQueuedFollowupRequestFrom(queueKey, followupRun);
@@ -235,11 +232,7 @@ async function executePreparedReplyAgentRunWithCompletion(
   // Adoption transfers the accepted input into ordinary execution custody.
   await admitFollowupRunLifecycle(followupRun);
   const runWithGoalReturn = createGoalContinuationReturn(
-    sessionKey &&
-      storePath &&
-      activeSessionEntry &&
-      (activeSessionEntry.agentHarnessId === undefined ||
-        activeSessionEntry.agentHarnessId === "openclaw")
+    sessionKey && storePath && activeSessionEntry
       ? {
           base: followupRun,
           initialGoalId:

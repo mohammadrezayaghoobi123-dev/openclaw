@@ -16,7 +16,11 @@ import { triageTestRuntimeEntrypoints } from "./triage-runtime.test-support.js";
 import { resolveUpdateInstallRoot } from "./update-install-root.js";
 import { managedServiceStateUpdateScript } from "./update-managed-service-handoff-state.test-support.js";
 import { createRetainedUpdateRecovery } from "./update-retained-recovery.test-support.js";
-import { createUpdateRun } from "./update-run-ledger.js";
+import {
+  createUpdateRun,
+  finishUpdateRun,
+  recordUpdateRunVerification,
+} from "./update-run-ledger.js";
 import { loadPluginCohortRecovery } from "./update-run-recovery-store.js";
 
 export async function prepareInterruptedManagedServiceFixture(params: {
@@ -29,8 +33,21 @@ export async function prepareInterruptedManagedServiceFixture(params: {
   operatorRestart?: "before-recovery" | "service-inspection";
   cut: "before" | "prepared" | "exchanging" | "publishing" | "after" | "risk";
   pluginCohort?: "own" | "foreign" | "risk";
+  /** An earlier run carries a false mark that post-core repair verifies. */
+  olderMark?: true;
   finalizeFailure?: true;
+  /** The updater hands its child lease to a candidate worker before SIGKILL, as finalization does. */
+  candidateWorker?: "killed" | "exits";
+  /** Instead of SIGKILL, report the pending recovery a finalizer deadline leaves. */
+  finalizerTimeout?: true;
 }) {
+  const olderMarkRunId = params.olderMark
+    ? seedFalseDataAtRiskMark({
+        ...process.env,
+        OPENCLAW_STATE_DIR: params.root,
+        OPENCLAW_CONFIG_PATH: path.join(params.root, "openclaw.json"),
+      })
+    : undefined;
   const fixture = await createPackageSwapFixture(params.root);
   const installRoot = fixture.packageRoot;
   const installedRecovery = path.join(installRoot, "dist/cli/daemon-cli.js");
@@ -76,6 +93,11 @@ export async function prepareInterruptedManagedServiceFixture(params: {
       fence.assertCurrent();
       ${managedServiceStateUpdateScript(params.statePath, "state.postCoreRepaired = true; state.repairRunId = runId;")};
       ledger.recordUpdateRunStep(runId, {step:"finalize:doctor",status:"completed"});
+      ${
+        olderMarkRunId
+          ? `ledger.recordUpdateRunStep(runId, {step:${JSON.stringify(`finalize:data-at-risk-verified:${olderMarkRunId}`)},status:"completed"});`
+          : ""
+      }
     });
     ${
       params.finalizeFailure
@@ -191,8 +213,30 @@ export async function prepareInterruptedManagedServiceFixture(params: {
       `
       }
       ${operatorRestart}
-      process.kill(process.pid,"SIGKILL");
+      ${
+        params.candidateWorker
+          ? `
+      const { withUpdateCommandExecutorChild } = await import(${runtimeUrl});
+      await withUpdateCommandExecutorChild(fence, ${JSON.stringify(installRoot)}, async (_grant, bindChild) => {
+        const worker = require("node:child_process").spawn(process.execPath,
+          ["-e", "setTimeout(() => {}, ${params.candidateWorker === "exits" ? 1500 : 60000})"], {detached:true, stdio:"ignore"});
+        await new Promise((resolve, reject) => worker.once("spawn", resolve).once("error", reject));
+        bindChild(worker.pid, worker.spawnargs);
+        ${params.candidateWorker === "killed" ? 'process.kill(-worker.pid, "SIGKILL"); await new Promise((resolve) => worker.once("exit", resolve));' : ""}
+        process.kill(process.pid,"SIGKILL");
+      });`
+          : ""
+      }
+      ${params.finalizerTimeout ? "" : 'process.kill(process.pid,"SIGKILL");'}
     });
+    ${
+      params.finalizerTimeout
+        ? `process.stdout.write(JSON.stringify({status:"error", mode:"npm", root:${JSON.stringify(installRoot)},
+      reason:"update-activation-timeout", before:{version:"1.0.0"}, after:{version:"2.0.0"}, steps:[],
+      recovery:{serviceRestartSafe:false, reason:"update-activation-timeout"}}), () => process.exit(1));
+    return;`
+        : ""
+    }
     `
     }
     ${operatorRestart}
@@ -286,4 +330,25 @@ function reservePluginCohort(env: NodeJS.ProcessEnv, runId: string, installRoot:
     },
     { env },
   );
+}
+
+/** An earlier update with a false mark, dated before the interrupted run. */
+function seedFalseDataAtRiskMark(env: NodeJS.ProcessEnv): string {
+  const { runId } = createUpdateRun(
+    { trigger: "cli", accepted: { startedAtMs: Date.now() - 60_000 } },
+    { env },
+  );
+  recordUpdateRunVerification(
+    runId,
+    {
+      recovery: {
+        serviceRestartSafe: false,
+        reason: "state-migration-started",
+        dataAtRisk: "rollback-state-unverified",
+      },
+    },
+    { env },
+  );
+  finishUpdateRun(runId, { status: "failed", reason: "state-migration-started" }, { env });
+  return runId;
 }

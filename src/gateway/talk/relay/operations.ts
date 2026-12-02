@@ -4,7 +4,7 @@ import { formatErrorMessage as formatError } from "../../../infra/errors.js";
 import { createDeferredCore } from "../../../shared/deferred.js";
 import { buildRealtimeVoiceAgentCancelProviderResult } from "../../../talk/agent-run-control-shared.js";
 import {
-  controlRealtimeVoiceAgentRun,
+  controlTalkAgentRun,
   type RealtimeVoiceAgentControlResult,
 } from "../../../talk/agent-run-control.js";
 import { withClientVoiceSessionSettlement } from "../../../talk/client-voice-session-lifecycle.js";
@@ -24,7 +24,6 @@ import { resolveOwnedActiveTalkRunTarget } from "../run-ownership.js";
 import { forgetUnifiedTalkSession, registerTalkConnectionCleanup } from "../session-registry.js";
 import {
   cancelTalkVoiceSessionChange,
-  isTalkVoiceSessionReplacing,
   registerTalkVoiceSession,
   unregisterTalkVoiceSession,
 } from "../voice-selection.js";
@@ -186,11 +185,7 @@ function finishRelaySessionClose(
   options?: RealtimeVoiceCloseOptions & { eventReason?: "output-cancelled" },
   preparation?: Promise<unknown>,
 ): Promise<void> {
-  const disposition =
-    options?.disposition ??
-    (isTalkVoiceSessionReplacing(session.id, session.connId, session.sessionTarget.agentId)
-      ? "detach"
-      : "abort");
+  const disposition = options?.disposition ?? "detach";
   unregisterTalkVoiceSession(session.id, session.connId, session.sessionTarget.agentId);
   session.transcriptReadiness.close();
   session.harness.close();
@@ -530,10 +525,10 @@ export function prepareTalkRealtimeRelayAgentControl(
   });
   return async () => {
     assertCurrent();
-    const result = await controlRealtimeVoiceAgentRun({
+    const result = await controlTalkAgentRun({
       sessionKey: canonicalKey,
       runTarget,
-      getToolAuthorityOverlay: () => {
+      getToolAuthorityOverlayAsync: () => {
         if (!session.getToolAuthorityOverlay) {
           throw new Error("Relay steering caller authority is unavailable");
         }
@@ -693,6 +688,6 @@ export function stopTalkRealtimeRelaySession(params: {
   disposition?: RealtimeVoiceCloseOptions["disposition"];
 }): void | Promise<void> {
   return closeRelaySession(getRelaySession(params.relaySessionId, params.connId), "completed", {
-    disposition: params.disposition ?? "abort",
+    disposition: params.disposition ?? "detach",
   });
 }

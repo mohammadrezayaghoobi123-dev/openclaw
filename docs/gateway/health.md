@@ -226,10 +226,20 @@ still alive. A confirmed missing executable or runtime loader failure marks
 `503` with `failing: ["child-runtime"]`. Worker requests explain which runtime
 failed and ask you to restart the Gateway. The diagnosis is logged once and
 further worker launches fail immediately; ordinary worker crashes do not mark
-the runtime unavailable. A health or readiness check that finds the executable
+the runtime unavailable. An explicit health check that finds the executable
 missing publishes the same diagnosis, even when resident workers still serve reads.
 Clients without `operator.admin` see `[redacted]` in `childRuntime.execPath` while
 the availability flag remains visible.
+
+HTTP readiness reads the runtime owner's recorded diagnosis; it does not launch a
+child, stat the executable, ping a database worker, or attempt a commit. A slow
+SQLite commit or filesystem operation alone does not make the Gateway unready
+while its admitted traffic can still be served. Startup and explicit health
+diagnostics retain executable verification, and actual child-launch failures
+publish the same diagnosis. Until one of those owners observes a broken runtime,
+readiness can remain green. Known failures still return `503` with their named
+`failing` owner; there is no elapsed-write-time threshold or new timeout verdict.
+`/healthz` remains HTTP liveness, and `/startupz` reads recorded startup state.
 
 For a service-managed Gateway, the lifecycle owner checks the effective service
 command's Node with a bounded `--version` probe. On macOS, the loaded launchd
@@ -399,8 +409,8 @@ stopping the sampler. At most two windows are retained; no profile files are
 written. Symbols and locations use the same redaction policy as on-demand
 diagnostic profiles. Inclusive counts overlap when a sampled stack contains
 several listed frames; they are not independent durations.
-The `deepest` stacks preserve the sampled leaf and nearest available OpenClaw
-caller, including across dependency frames. `[...]` marks omitted intermediate
+The `deepest` stacks preserve the sampled leaf and up to three OpenClaw frames,
+including across dependency frames. `[...]` marks omitted intermediate
 frames. If a continuation has no recorded OpenClaw frame, its captured task
 appears as `[async task:...]`, distinct from a sampled call frame. Unnamed work
 remains unattributed. Lower-ranked entries are dropped first to keep each report within 2 KiB;
