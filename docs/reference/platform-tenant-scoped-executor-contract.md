@@ -27,7 +27,7 @@ No production, Gateway live state, user configuration, or deployed Scheduler is 
 | Local run lifecycle and tool execution | OpenClaw Agent Run Admission | Bind platform authority to the existing admitted-run lifecycle |
 | Audit provenance | OpenClaw audit owner | Record bounded metadata only; audit rows never authorize execution |
 
-There is one authority owner per decision. The current Master-Brain-MCP-Hub is a Brain memory adapter, not the authenticated Ledger transport. OpenClaw is an Executor, not a second Scheduler or Ledger.
+There is one authority owner per decision. The current Master-Brain-MCP-Hub is a Brain memory adapter, not the Executor Gateway or Ledger transport. OpenClaw is an Executor, not a second Scheduler or Ledger.
 
 ## Execution classes
 
@@ -41,9 +41,9 @@ A public Gateway/API/plugin request cannot create `PLATFORM_TASK` authority by s
 
 ## Ledger claim-receipt contract
 
-The OpenClaw adapter does not accept or verify the TenantDirectory permit directly. The current platform protocol verifies that permit inside the Ledger, then returns a committed claim receipt over the authenticated Ledger service channel.
+The OpenClaw adapter does not connect directly to the Ledger and does not accept or verify the TenantDirectory permit. The current Chat-gpt Worker exposes a dedicated bearer-authenticated Executor Gateway at POST /v1/executor/*; the Gateway maps a per-worker credential to workerId, mints the short-lived Ledger worker assertion server-side, and calls the Ledger Durable Object. The existing MCP shared bearer and MCP task_submit tool are separate and must not be reused as Executor identity.
 
-The TenantDirectory-to-Ledger `esp1` claims are verified and consumed by the Ledger, not by OpenClaw. The OpenClaw adapter receives the following Ledger claim receipt over its authenticated service channel:
+The TenantDirectory-to-Ledger esp1 claims are verified and consumed by the Ledger, not by OpenClaw. The OpenClaw adapter receives the following Ledger claim receipt over HTTPS from the Executor Gateway:
 
 | Claim | Requirement |
 | --- | --- |
@@ -62,15 +62,15 @@ The TenantDirectory signature and the Ledger's atomic claim transaction are the 
 
 ## Lease and fencing lifecycle
 
-1. **Authenticate:** connect to the pinned Ledger API using a host-held Executor credential; public Gateway/plugin ingress cannot supply or override it.
-2. **Claim:** submit the exact tenant/project/worker/claimOperationId request. The Ledger performs its existing TenantDirectory `esp1` verification and atomically consumes the permit while writing the Lease generation.
-3. **Verify receipt:** accept only a successful Ledger claim receipt returned on the authenticated channel. Match worker ID, claimOperationId, tenant/project/task, Task digest, start reservation, generation and lease expiry. Reject a receipt marked `reconciliationRequired`.
+1. **Authenticate:** connect to the configured HTTPS Executor Gateway using a per-worker credential stored only in the OpenClaw host secret store; public Gateway/plugin ingress cannot supply or override it.
+2. **Claim:** POST /v1/executor/claim with tenant/project/task selectors, leaseMs and claimOperationId. The Gateway maps the credential to workerId, then the Ledger performs its existing TenantDirectory esp1 verification and atomically consumes the permit while writing the Lease generation.
+3. **Verify receipt:** accept only a successful Ledger claim receipt returned by the Gateway. Match worker ID, claimOperationId, tenant/project/task, Task projection, start reservation, generation and lease expiry. Reject a receipt marked reconciliationRequired.
 4. **Bind:** create a host-only, non-serializable platform authority handle and attach it to the existing OpenClaw prepared run. Public ingress cannot manufacture or clone this handle.
 5. **Admit once:** call the existing Agent Run Admission once. Retries and model fallbacks reuse the same admitted context and Task attempt; they do not mint a second Task claim.
 6. **Maintain:** a trusted lease controller renews the lease before its safety margin using the same authenticated Executor identity and fencing generation. It publishes current authority locally and aborts the run if renewal fails beyond the bounded grace period, the Ledger revokes the lease, or the generation is superseded.
 7. **Fence:** every write-capable tool/side-effect boundary checks the current admitted-run authority and abort signal. A lost or superseded lease prevents new side effects. Work already in progress may finish only where the existing OpenClaw cancellation contract permits; it cannot settle as current.
 8. **Settle:** completion/failure/unknown is submitted with Task ID, tenant/project, worker ID and lease generation. The Ledger atomically rejects stale generations. OpenClaw never marks the Ledger Task complete from local process state alone.
-9. **Close:** on terminal outcome, error, cancellation, timeout, Gateway shutdown or lease loss, close the existing admitted context, stop renewals, and release local resources. Lease release/settlement is idempotent and fenced.
+9. **Close:** on terminal outcome, error, cancellation, timeout, Gateway shutdown or lease loss, close the existing admitted context, stop renewals, and release local resources. POST /v1/executor/release releases only the exact current lease generation.
 
 The lease controller must not hold an unbounded process-local lock, create an independent Task queue, or retry a Task creation operation after an ambiguous commit.
 
@@ -138,11 +138,12 @@ No change to the generic audit envelope is authorized merely to carry platform T
 15. Audit disabled/enabled does not change authorization behavior.
 16. Audit records contain no raw permit, token, prompt, tool payload or Task input.
 17. Terminal, cancellation, shutdown and lease-loss paths close the run and stop renewal.
-18. Duplicate settlement is idempotent only for the same Task attempt and lease generation.
+18. Duplicate outcome transition is idempotent only for the same Task version and lease generation.
+19. Executor cannot transition a Task to COMPLETED; only independent review can approve completion.
 
 ## Implementation gates
 
-This contract is not ready for runtime implementation until the platform repositories publish and test the exact permit schema, signing algorithm/key rotation contract, Ledger claim/renew/reconcile/settle API, lease timing bounds, capability vocabulary and failure semantics.
+The platform Gateway and Ledger branch now contain a first implementation slice for claim, renew, release, state read and bounded nonterminal transition. Runtime integration in OpenClaw is still gated on exact Gateway schema compatibility, secure per-worker credential storage/rotation, lease timing measurements, capability-to-tool mapping and end-to-end owner-path tests.
 
 Implementation must then proceed as one owner-led cutover with a failing production-boundary test first, focused implementation, consumer tests, typecheck/lint/format, full relevant CI and independent hostile review. A documentation-only contract does not prove runtime enforcement.
 
@@ -153,5 +154,5 @@ Implementation must then proceed as one owner-led cutover with a failing product
 - No audit-based authorization.
 - No local/offline fallback for platform Task execution.
 - No changes to LOCAL execution behavior.
-- No automatic retry of UNKNOWN.
+- No new claimOperationId or second Task creation while the original claim outcome is UNKNOWN; only exact idempotent claim replay is permitted.
 - No production configuration, live Gateway, release or deployment changes.
