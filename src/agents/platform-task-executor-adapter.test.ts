@@ -29,7 +29,7 @@ const ADMISSION_RECEIPT = {
   tenantId: TENANT,
   projectId: PROJECT,
   principalId: "principal-alpha",
-  action: "task.execute",
+  action: "task.create",
   resourceDigest: "a".repeat(64),
   taskDigest: "b".repeat(64),
   idempotencyKeyDigest: "c".repeat(64),
