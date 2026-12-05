@@ -59,13 +59,16 @@ function assertStartResponse(value: unknown, claim: ClaimReceipt): {
       value.task.taskId !== claim.task.taskId ||
       value.task.tenantId !== claim.task.tenantId ||
       value.task.projectId !== claim.task.projectId ||
-      value.task.executorId !== claim.workerId ||
+      (value.task.executorId ?? value.task.assignedAgentId) !== claim.workerId ||
       value.task.state !== "RUNNING" ||
       !Number.isSafeInteger(value.task.version) || Number(value.task.version) <= claim.task.version ||
       !Number.isSafeInteger(value.leaseUntil) || Number(value.leaseUntil) <= Date.now()) {
     throw new Error("Ledger start receipt is not a matching RUNNING transition.");
   }
-  return { task: value.task as ClaimReceipt["task"], leaseUntil: Number(value.leaseUntil) };
+  return {
+    task: { ...value.task, executorId: value.task.executorId ?? value.task.assignedAgentId } as ClaimReceipt["task"],
+    leaseUntil: Number(value.leaseUntil),
+  };
 }
 
 function assertRenewResponse(value: unknown, generation: number): number {
