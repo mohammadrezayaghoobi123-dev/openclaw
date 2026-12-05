@@ -104,7 +104,7 @@ function makeFetch(options: {
           leaseGeneration: 4,
           leaseUntil: Date.now() + 30_000,
           startReservationId: "reservation-001",
-          executionPermitJti: "permit-001",
+          executionPermitJti: "esp-permit-001",
           admissionReceipt: options.stateAdmissionReceipt ?? options.admissionReceipt ?? ADMISSION_RECEIPT,
         },
         leaseCurrent: stateReads <= 2 ? true : (options.stateLeaseCurrent ?? true),
@@ -139,6 +139,8 @@ async function prepare(options: {
   verifyArtifacts?: boolean;
   omitAdmissionReceipt?: boolean;
   admissionReceipt?: unknown;
+  stateAdmissionReceipt?: unknown;
+  verifyArtifactsThrows?: boolean;
 } = {}) {
   const { fetchImpl, calls } = makeFetch(options);
   const session = await preparePlatformTaskExecutorSession({

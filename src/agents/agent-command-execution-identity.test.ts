@@ -232,13 +232,32 @@ describe("Gateway agent command execution identity", () => {
         if (sourceController.signal.aborted) throw new Error("source revoked");
       },
     }, { now: () => now });
-    const prepared = prepareIdentity({
+    let captured: ExecutionIdentityAdmissionWork | undefined;
+    cleanupSink = configureExecutionIdentityAdmissionSink(work => {
+      captured = work;
+      return true;
+    });
+    const opts = {
       message: "run under Ledger authority",
       allowModelOverride: false,
       platformTaskExecutionAuthority: authority,
+    };
+    attachAgentCommandAdmissionFacts(opts, {
+      ingress: { kind: "task", boundary: "platform-task-executor", state: "present" },
+      invoker: { state: "present", kind: "agent", rawPrincipalRef: "worker-identity-1" },
+      assurance: [],
     });
+    const prepared = prepareIdentity(opts);
     const admitted = await prepared.admit("embedded");
     expect(readPlatformTaskExecutionAuthority(admitted)).toBe(authority);
+    expect(captured).toMatchObject({
+      kind: "capture",
+      envelope: {
+        ingress: { kind: "task", boundary: "platform-task-executor" },
+        invoker: { state: "present", kind: "agent", rawPrincipalRef: "worker-identity-1" },
+        assurance: [],
+      },
+    });
     prepared.close();
     expect(authority.signal.aborted).toBe(true);
     expect(readPlatformTaskExecutionAuthority(admitted)).toBeUndefined();

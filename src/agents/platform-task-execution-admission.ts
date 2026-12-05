@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { getAgentCommandAdmissionFacts } from "./agent-command-admission-facts.js";
 import {
   createOperationalRunInstanceRef,
   getAdmittedRunDelegatedAuthority,
@@ -368,6 +369,7 @@ export function preparePlatformTaskRunAdmission(params: {
     params.authority.assertCurrent();
     const operationalRunInstance =
       params.operationalRunInstance ?? createOperationalRunInstanceRef(params.runId);
+    const admissionFacts = getAgentCommandAdmissionFacts(operationalRunInstance);
     prepared = prepareAgentRunAdmission({
       cfg: params.cfg,
       runId: params.runId,
@@ -376,11 +378,16 @@ export function preparePlatformTaskRunAdmission(params: {
       facts: {
         runId: params.runId,
         agentId: params.agentId,
-        ingress: {
+        ingress: admissionFacts?.ingress ?? {
           kind: "system",
           boundary: "platform-task-executor",
           state: "present",
         },
+        ...(admissionFacts?.invoker ? { invoker: admissionFacts.invoker } : {}),
+        ...(admissionFacts?.representedSubject
+          ? { representedSubject: admissionFacts.representedSubject }
+          : {}),
+        ...(admissionFacts?.assurance ? { assurance: admissionFacts.assurance } : {}),
       },
       assertSourceCurrent: params.authority.assertCurrent,
       onAdmitted: async context => {
