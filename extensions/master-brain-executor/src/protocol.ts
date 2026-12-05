@@ -116,9 +116,9 @@ export function parseExecutorConfig(
   } catch {
     throw new Error("endpoint must be an absolute HTTPS URL.");
   }
-  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password ||
-      endpoint.search || endpoint.hash) {
-    throw new Error("endpoint must be HTTPS and must not contain credentials, query, or fragment.");
+  if (endpoint.protocol !== "https:" || endpoint.pathname !== "/" ||
+      endpoint.username || endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("endpoint must be an origin-root HTTPS URL without credentials, path, query, or fragment.");
   }
   const token = env[input.tokenEnv];
   if (typeof token !== "string" || token.length < 32 || token.length > 512) {
