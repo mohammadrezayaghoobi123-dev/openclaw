@@ -241,22 +241,28 @@ export function createMasterBrainExecutorService(
         let runId = active.runId;
         if (!runId) {
           await ensureTaskSession(api, ctx, config, active.sessionKey);
-          const run = await api.runtime.subagent.run({
-            sessionKey: active.sessionKey,
-            message: buildTaskPrompt(active.claim.task, config),
-            extraSystemPrompt: buildExecutorSystemPrompt(config),
-            promptMode: "minimal",
-            idempotencyKey: buildRunIdempotencyKey(
-              config,
-              active.claim.task.taskId,
-              active.claim.leaseGeneration,
-            ),
-            assertCurrent: () => {
-              if (ctx.scheduler.signal.aborted || Date.now() >= active.claim.leaseUntil) {
-                throw new Error("Executor Lease is no longer current at run admission.");
-              }
-            },
-          });
+          let run;
+          try {
+            run = await api.runtime.subagent.run({
+              sessionKey: active.sessionKey,
+              message: buildTaskPrompt(active.claim.task, config),
+              extraSystemPrompt: buildExecutorSystemPrompt(config),
+              promptMode: "minimal",
+              idempotencyKey: buildRunIdempotencyKey(
+                config,
+                active.claim.task.taskId,
+                active.claim.leaseGeneration,
+              ),
+              assertCurrent: () => {
+                if (ctx.scheduler.signal.aborted || Date.now() >= active.claim.leaseUntil) {
+                  throw new Error("Executor Lease is no longer current at run admission.");
+                }
+              },
+            });
+          } catch (error) {
+            await markUnknown(active, safeReason(error));
+            return;
+          }
           runId = run.runId;
           if (typeof runId !== "string" || runId.length < 1 || runId.length > 160) {
             await markUnknown(active, "OPENCLAW_RUN_ID_INVALID");
