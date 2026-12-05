@@ -38,6 +38,13 @@ The immutable scope is:
 
 The live Lease snapshot adds `leaseUntil`. Lease renewal may extend `leaseUntil`, but must not silently change tenant, project, Task, executor, Task version, Task state, Lease generation, reservation, permit JTI, or claim operation. A new generation is a new execution authority and requires a new admission.
 
+
+## Admission Receipt semantics
+
+The Ledger-issued Admission Receipt is proof of policy-governed Task admission, not an execution credential. Its canonical action is exactly `task.create`, matching the Ledger admission test helper and the platform admission signer contract. The OpenClaw adapter must reject any other action, including `task.execute`.
+
+Execution authority is separate: it is established by the authenticated Executor identity, the Ledger-verified Execution Start Permit, and the current tenant/project/Task Lease generation. A valid Admission Receipt alone must never authorize command execution. Claim replay and State read-back must preserve the exact immutable Receipt originally returned by the Ledger.
+
 ## Ownership and trust boundary
 
 - Ledger owns Task state, Admission Receipt, Lease, Lease generation, reservation, permit-JTI consumption, and claim idempotency.
