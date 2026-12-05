@@ -69,6 +69,9 @@ function makeFetch(options: {
   stateAdmissionReceipt?: unknown;
   verifyArtifactsThrows?: boolean;
   claimResponseLostOnce?: boolean;
+  claimResponseBodyLostOnce?: boolean;
+  claimResponseLostTwice?: boolean;
+  claimRejected?: boolean;
 } = {}) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
   let stateReads = 0;
@@ -80,10 +83,16 @@ function makeFetch(options: {
 
     if (path.endsWith("/claim")) {
       claimCalls += 1;
-      if (options.claimResponseLostOnce && claimCalls === 1) {
+      if (options.claimResponseLostTwice || (options.claimResponseLostOnce && claimCalls === 1)) {
         // The Ledger accepted and committed this Claim, but the response was lost in transit.
         throw new TypeError("connection closed after Ledger commit");
       }
+      if (options.claimResponseBodyLostOnce && claimCalls === 1) {
+        const response = new Response("", { status: 200 });
+        vi.spyOn(response, "text").mockRejectedValueOnce(new TypeError("response body stream lost"));
+        return response;
+      }
+      if (options.claimRejected) return Response.json({ error: "CLAIM_CONFLICT" }, { status: 409 });
       return Response.json({
         claimed: true,
         replay: claimCalls > 1,
@@ -149,6 +158,9 @@ async function prepare(options: {
   stateAdmissionReceipt?: unknown;
   verifyArtifactsThrows?: boolean;
   claimResponseLostOnce?: boolean;
+  claimResponseBodyLostOnce?: boolean;
+  claimResponseLostTwice?: boolean;
+  claimRejected?: boolean;
 } = {}) {
   const { fetchImpl, calls } = makeFetch(options);
   const session = await preparePlatformTaskExecutorSession({
@@ -217,6 +229,51 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     expect(session.state).toBe("handed-off");
   });
 
+
+  it("replays the exact same Claim when the response body stream is lost", async () => {
+    const { session, calls } = await prepare({ claimResponseBodyLostOnce: true });
+    const claims = calls.filter(call => call.path === "/v1/executor/claim");
+    expect(claims).toHaveLength(2);
+    expect(claims[1].body).toEqual(claims[0].body);
+    expect(session.claim.replay).toBe(true);
+    await session.close();
+  });
+
+  it("preserves an unknown Claim outcome after two ambiguous transport failures", async () => {
+    const { fetchImpl, calls } = makeFetch({ claimResponseLostTwice: true });
+    await expect(new PlatformTaskExecutorClient({
+      endpoint: "https://executor.example",
+      credential: CREDENTIAL,
+      workerId: WORKER,
+      fetchImpl,
+    }).claim({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      taskId: TASK,
+      claimOperationId: CLAIM_ID,
+      leaseMs: 30_000,
+    })).rejects.toMatchObject({ code: "EXECUTOR_CLAIM_OUTCOME_UNKNOWN" });
+    const claims = calls.filter(call => call.path === "/v1/executor/claim");
+    expect(claims).toHaveLength(2);
+    expect(claims[1].body).toEqual(claims[0].body);
+  });
+
+  it("does not retry an explicit Ledger Claim rejection", async () => {
+    const { fetchImpl, calls } = makeFetch({ claimRejected: true });
+    await expect(new PlatformTaskExecutorClient({
+      endpoint: "https://executor.example",
+      credential: CREDENTIAL,
+      workerId: WORKER,
+      fetchImpl,
+    }).claim({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      taskId: TASK,
+      claimOperationId: CLAIM_ID,
+      leaseMs: 30_000,
+    })).rejects.toMatchObject({ code: "CLAIM_CONFLICT", status: 409 });
+    expect(calls.filter(call => call.path === "/v1/executor/claim")).toHaveLength(1);
+  });
 
   it("replays the exact same Ledger Claim operation after the response is lost", async () => {
     const { session, calls } = await prepare({ claimResponseLostOnce: true });
