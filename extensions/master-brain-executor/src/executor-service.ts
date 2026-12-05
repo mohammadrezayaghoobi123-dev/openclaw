@@ -206,6 +206,7 @@ export function createMasterBrainExecutorService(
             taskId: active.claim.task.taskId,
             leaseGeneration: active.claim.leaseGeneration,
             expectedVersion: active.claim.task.version,
+            claimOperationId: active.claim.claimOperationId,
           }, ctx.scheduler.signal);
           const receipt = assertStartResponse(started, active.claim);
           active = {
