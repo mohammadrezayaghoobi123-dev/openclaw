@@ -148,6 +148,7 @@ async function prepare(options: {
   admissionReceipt?: unknown;
   stateAdmissionReceipt?: unknown;
   verifyArtifactsThrows?: boolean;
+  claimResponseLostOnce?: boolean;
 } = {}) {
   const { fetchImpl, calls } = makeFetch(options);
   const session = await preparePlatformTaskExecutorSession({
