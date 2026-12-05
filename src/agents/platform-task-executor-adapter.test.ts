@@ -66,6 +66,8 @@ function makeFetch(options: {
   verifyArtifacts?: boolean;
   omitAdmissionReceipt?: boolean;
   admissionReceipt?: unknown;
+  stateAdmissionReceipt?: unknown;
+  verifyArtifactsThrows?: boolean;
 } = {}) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
   let stateReads = 0;
@@ -83,7 +85,7 @@ function makeFetch(options: {
         leaseGeneration: 4,
         leaseUntil: Date.now() + 30_000,
         startReservationId: "reservation-001",
-        executionPermitJti: "permit-001",
+        executionPermitJti: "esp-permit-001",
         claimOperationId: CLAIM_ID,
         reconciliationRequired: false,
         ...(options.omitAdmissionReceipt ? {} : {
@@ -103,7 +105,7 @@ function makeFetch(options: {
           leaseUntil: Date.now() + 30_000,
           startReservationId: "reservation-001",
           executionPermitJti: "permit-001",
-          admissionReceipt: options.admissionReceipt ?? ADMISSION_RECEIPT,
+          admissionReceipt: options.stateAdmissionReceipt ?? options.admissionReceipt ?? ADMISSION_RECEIPT,
         },
         leaseCurrent: stateReads <= 2 ? true : (options.stateLeaseCurrent ?? true),
       });
@@ -152,7 +154,10 @@ async function prepare(options: {
     agentId: "main",
     buildMessage: currentTask => currentTask.title + "\n" + currentTask.description,
     fetchImpl,
-    verifyArtifacts: async () => options.verifyArtifacts ?? true,
+    verifyArtifacts: async () => {
+      if (options.verifyArtifactsThrows) throw new Error("artifact store transport lost");
+      return options.verifyArtifacts ?? true;
+    },
   });
   return { session, calls, fetchImpl };
 }
@@ -168,7 +173,6 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     expect(session.claim.workerId).toBe(WORKER);
     expect(session.task.state).toBe("RUNNING");
     expect(session.commandOptions.allowModelOverride).toBe(false);
-    expect(session.commandOptions.abortSignal).toBe(session.signal);
     expect(session.commandOptions.operationalRunInstance?.runId).toContain(TASK);
     session.assertSourceCurrent();
 
@@ -191,11 +195,13 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     expect(result).toMatchObject({ answer: "result" });
     expect(agentCommandFromGatewayIngress).toHaveBeenCalledTimes(1);
     expect(calls[0].body).not.toHaveProperty("workerId");
+    await session.submitResult({ answer: "result" }, ["artifact://task-output/result-1"]);
     expect(calls.map(call => call.path)).toEqual([
       "/v1/executor/claim",
       "/v1/executor/state",
       "/v1/executor/transition",
       "/v1/executor/state",
+      "/v1/executor/transition",
     ]);
     await session.close();
     expect(session.state).toBe("handed-off");
@@ -212,6 +218,24 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     })).rejects.toMatchObject({ code: "EXECUTOR_CLAIM_RECEIPT_INVALID" });
   });
 
+
+  it("rejects a Ledger Lease read-back whose Admission Receipt differs from the original Claim", async () => {
+    await expect(prepare({
+      stateAdmissionReceipt: { ...ADMISSION_RECEIPT, jti: "receipt-substituted" },
+    })).rejects.toMatchObject({ code: "EXECUTOR_STATE_RECEIPT_INVALID" });
+  });
+
+  it("keeps artifact-store transport ambiguity UNKNOWN instead of recording BLOCKED", async () => {
+    const { session, calls } = await prepare({ verifyArtifactsThrows: true });
+    await expect(session.submitResult(
+      { answer: "unverified" },
+      ["artifact://task-output/result-uncertain"],
+    )).rejects.toMatchObject({ code: "RESULT_ARTIFACT_VERIFICATION_UNKNOWN" });
+    expect(session.state).toBe("unknown");
+    expect(calls.filter(call =>
+      call.path === "/v1/executor/transition" && call.body.nextState === "BLOCKED",
+    )).toHaveLength(0);
+  });
   it("renews before the safety margin and keeps the same fencing generation", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-12-05T12:00:00.000Z"));

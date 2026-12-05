@@ -278,12 +278,13 @@ export class PlatformTaskExecutorClient {
       result.read !== true ||
       result.workerId !== this.workerId ||
       !result.task ||
-      (result.lease !== null && (
+      !Object.prototype.hasOwnProperty.call(result, "lease") ||
+      (result.lease !== null && (!result.lease ||
         !Number.isSafeInteger(result.lease.leaseGeneration) ||
         !Number.isSafeInteger(result.lease.leaseUntil) ||
         !validIdentifier(result.lease.startReservationId) ||
         !validIdentifier(result.lease.executionPermitJti)
-      ))
+      )))
     ) {
       throw new PlatformTaskExecutorError("EXECUTOR_STATE_RECEIPT_INVALID");
     }
@@ -623,8 +624,13 @@ export class PlatformTaskExecutorSession {
       throw new PlatformTaskExecutorError("RESULT_EXCEEDS_HASHING_LIMIT");
     }
     const resultDigest = createHash("sha256").update(encoded).digest("hex");
-    let verified = false;
-    try { verified = await this.verifyArtifacts(artifactRefs, resultDigest, this.task); } catch {}
+    let verified: boolean;
+    try {
+      verified = await this.verifyArtifacts(artifactRefs, resultDigest, this.task);
+    } catch {
+      this.markUnknown();
+      throw new PlatformTaskExecutorError("RESULT_ARTIFACT_VERIFICATION_UNKNOWN");
+    }
     if (!verified) {
       try { await this.markBlocked("RESULT_ARTIFACT_UNAVAILABLE"); } catch { this.markLost(); }
       throw new PlatformTaskExecutorError("DURABLE_RESULT_ARTIFACT_NOT_VERIFIED");
