@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { agentCommandFromGatewayIngress } from "./agent-command.js";
 import { getAgentCommandAdmissionFacts } from "./agent-command-admission-facts.js";
 import {
+  PlatformTaskExecutorClient,
   PlatformTaskExecutorError,
   preparePlatformTaskExecutorSession,
 } from "./platform-task-executor-adapter.js";
