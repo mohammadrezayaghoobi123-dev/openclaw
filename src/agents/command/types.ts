@@ -1,4 +1,5 @@
 import type { FastMode } from "@openclaw/normalization-core/string-coerce";
+import type { PlatformTaskExecutionAuthority } from "../platform-task-execution-admission.js";
 import type { AgentInternalEvent } from "../../agents/internal-events.js";
 import type { SpawnedRunMetadata } from "../../agents/spawned-context.js";
 import type { PromptMode, SilentReplyPromptMode } from "../../agents/system-prompt.types.js";
@@ -97,6 +98,8 @@ export type AgentCommandOpts = {
   /** Account ID for multi-account channel routing. */
   accountId?: string;
   runContext?: AgentRunContext;
+  /** Host-issued one-run Ledger Lease capability; never accepted from public ingress. */
+  platformTaskExecutionAuthority?: PlatformTaskExecutionAuthority;
   /** Client capabilities captured by trusted Gateway ingress. */
   clientCaps?: string[];
   /** Exact Control UI destination captured by trusted Gateway ingress. */
@@ -261,6 +264,7 @@ export type AgentCommandOpts = {
 
 /** Public ingress clears the same host-owned fields its option type excludes. */
 export const AGENT_COMMAND_PUBLIC_INGRESS_DEFAULTS = {
+  platformTaskExecutionAuthority: undefined,
   clientCaps: undefined,
   gatewayUiCommandTarget: undefined,
   toolBindings: undefined,

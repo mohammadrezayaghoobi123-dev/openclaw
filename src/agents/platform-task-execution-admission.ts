@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { getAgentCommandAdmissionFacts } from "./agent-command-admission-facts.js";
 import {
   createOperationalRunInstanceRef,
   getAdmittedRunDelegatedAuthority,
@@ -49,7 +50,7 @@ export type PlatformTaskAdmissionReceipt = Readonly<{
   tenantId: string;
   projectId: string;
   principalId: string;
-  action: string;
+  action: "task.create";
   resourceDigest: string;
   taskDigest: string;
   idempotencyKeyDigest: string;
@@ -156,13 +157,7 @@ function readAdmissionReceipt(
   ) {
     throw new Error("Platform task Admission Receipt scope mismatch.");
   }
-  if (
-    typeof value.action !== "string" ||
-    value.action.length < 1 ||
-    value.action.length > 128 ||
-    value.action.trim() !== value.action ||
-    /[\u0000-\u001f\u007f]/.test(value.action)
-  ) {
+  if (value.action !== "task.create") {
     throw new TypeError("Platform task Admission Receipt action is invalid.");
   }
   for (const field of ["resourceDigest", "taskDigest", "idempotencyKeyDigest", "inputHash", "grantDigest"] as const) {
@@ -188,6 +183,13 @@ function readAdmissionReceipt(
   return Object.freeze(Object.fromEntries(
     RECEIPT_KEYS.map(key => [key, value[key]]),
   ) as unknown as PlatformTaskAdmissionReceipt);
+}
+
+export function validatePlatformTaskAdmissionReceipt(
+  value: unknown,
+  scope: Pick<PlatformTaskExecutionScope, "tenantId" | "projectId" | "taskId">,
+): PlatformTaskAdmissionReceipt {
+  return readAdmissionReceipt(value as PlatformTaskAdmissionReceipt, scope);
 }
 
 function receiptMatches(
@@ -361,6 +363,7 @@ export function preparePlatformTaskRunAdmission(params: {
     params.authority.assertCurrent();
     const operationalRunInstance =
       params.operationalRunInstance ?? createOperationalRunInstanceRef(params.runId);
+    const admissionFacts = getAgentCommandAdmissionFacts(operationalRunInstance);
     prepared = prepareAgentRunAdmission({
       cfg: params.cfg,
       runId: params.runId,
@@ -369,11 +372,16 @@ export function preparePlatformTaskRunAdmission(params: {
       facts: {
         runId: params.runId,
         agentId: params.agentId,
-        ingress: {
+        ingress: admissionFacts?.ingress ?? {
           kind: "system",
           boundary: "platform-task-executor",
           state: "present",
         },
+        ...(admissionFacts?.invoker ? { invoker: admissionFacts.invoker } : {}),
+        ...(admissionFacts?.representedSubject
+          ? { representedSubject: admissionFacts.representedSubject }
+          : {}),
+        ...(admissionFacts?.assurance ? { assurance: admissionFacts.assurance } : {}),
       },
       assertSourceCurrent: params.authority.assertCurrent,
       onAdmitted: async context => {

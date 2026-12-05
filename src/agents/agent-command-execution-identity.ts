@@ -9,6 +9,7 @@ import {
   prepareAgentRunAdmission,
   type OperationalRunInstanceRef,
 } from "./admitted-run-context.js";
+import { preparePlatformTaskRunAdmission } from "./platform-task-execution-admission.js";
 import {
   attachAgentCommandAdmissionFacts,
   getAgentCommandAdmissionFacts,
@@ -112,9 +113,18 @@ export function prepareAgentCommandExecutionIdentity(params: {
     onAdmitted: opts.onAdmittedRunContext,
   };
   const spawnFacts = readAgentCommandExecutionIdentitySpawnFacts(opts);
-  const preparedAdmission = spawnFacts
-    ? prepareAgentCommandRunAdmission(admissionParams, spawnFacts)
-    : executionIdentity.prepare(admissionParams);
+  const preparedAdmission = opts.platformTaskExecutionAuthority
+    ? preparePlatformTaskRunAdmission({
+        cfg: prepared.cfg,
+        runId: prepared.runId,
+        agentId: prepared.sessionAgentId,
+        operationalRunInstance,
+        authority: opts.platformTaskExecutionAuthority,
+        onAdmitted: opts.onAdmittedRunContext,
+      })
+    : spawnFacts
+      ? prepareAgentCommandRunAdmission(admissionParams, spawnFacts)
+      : executionIdentity.prepare(admissionParams);
   const admission = opts.onPostAdmittedRunContext
     ? withPostAdmissionExecutionOwnerBinding(preparedAdmission, opts.onPostAdmittedRunContext)
     : preparedAdmission;

@@ -23,7 +23,7 @@ const scope = {
     tenantId: "tenant-ada",
     projectId: "project-engineering",
     principalId: "principal-ada",
-    action: "task.execute",
+    action: "task.create",
     resourceDigest: "a".repeat(64),
     taskDigest: "b".repeat(64),
     idempotencyKeyDigest: "c".repeat(64),
@@ -311,4 +311,12 @@ it("reuses one admitted context across runtime fallback and never revives after 
   expect(readPlatformTaskExecutionAuthority(first)).toBeUndefined();
   expect(() => authority.assertCurrent()).toThrow("closed");
   await expect(prepared.admit("embedded")).rejects.toThrow("already closed");
+});
+
+it("rejects an execution-action string because the Ledger Admission Receipt is task.create", () => {
+  const fixture = createSource();
+  expect(() => createPlatformTaskExecutionAuthority({
+    ...fixture.source,
+    admissionReceipt: { ...scope.admissionReceipt, action: "task.execute" },
+  }, { now: () => 1_800_000_000_000 })).toThrow("Admission Receipt action is invalid");
 });
