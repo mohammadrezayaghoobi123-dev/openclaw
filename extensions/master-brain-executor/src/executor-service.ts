@@ -77,8 +77,10 @@ function assertRenewResponse(value: unknown, generation: number): number {
   return Number(value.leaseUntil);
 }
 
-function isFinalizedResponse(value: unknown): boolean {
-  return isRecord(value) && value.updated === true && value.released === true;
+function isFinalizedResponse(value: unknown, outcome: "success" | "failed"): boolean {
+  const expectedState = outcome === "success" ? "VERIFYING" : "BLOCKED";
+  return isRecord(value) && value.updated === true && value.leaseRetained === true &&
+    isRecord(value.task) && value.task.state === expectedState;
 }
 
 async function ensureTaskSession(
@@ -162,7 +164,7 @@ export function createMasterBrainExecutorService(
             summary: active.finalization.summary,
             outcome: active.finalization.outcome,
           }, ctx.scheduler.signal);
-          if (!isFinalizedResponse(result)) {
+          if (!isFinalizedResponse(result, active.finalization.outcome)) {
             await markUnknown(active, "LEDGER_FINALIZATION_OR_RELEASE_UNCONFIRMED");
             return;
           }
