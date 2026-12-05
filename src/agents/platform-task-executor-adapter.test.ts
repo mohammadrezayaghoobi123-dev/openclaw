@@ -20,6 +20,32 @@ const TASK = "task-001";
 const WORKER = "openclaw-primary";
 const CLAIM_ID = "claim-operation-001";
 const CREDENTIAL = "oec1.test-kid." + "A".repeat(43);
+const RECEIPT_NOW = Date.now();
+const ADMISSION_RECEIPT = {
+  admissionId: "admission-001",
+  jti: "admission-receipt-001",
+  taskId: TASK,
+  tenantId: TENANT,
+  projectId: PROJECT,
+  principalId: "principal-alpha",
+  action: "task.execute",
+  resourceDigest: "a".repeat(64),
+  taskDigest: "b".repeat(64),
+  idempotencyKeyDigest: "c".repeat(64),
+  inputHash: "d".repeat(64),
+  membershipId: "membership-alpha",
+  membershipVersion: 2,
+  policyScopeEpoch: 1,
+  policyRuleVersion: 3,
+  policyRuleResourceDigest: "*",
+  policyDecisionId: "policy-decision-001",
+  issuedAt: RECEIPT_NOW - 1_000,
+  expiresAt: RECEIPT_NOW + 60_000,
+  keyId: "tenant-key-1",
+  grantDigest: "e".repeat(64),
+  signerKeysetVersion: 1,
+  createdAt: RECEIPT_NOW - 1_000,
+};
 
 function task(state: string, version: number) {
   return {
@@ -38,6 +64,8 @@ function makeFetch(options: {
   renewFails?: boolean;
   stateLeaseCurrent?: boolean;
   verifyArtifacts?: boolean;
+  omitAdmissionReceipt?: boolean;
+  admissionReceipt?: unknown;
 } = {}) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
   let stateReads = 0;
@@ -58,6 +86,9 @@ function makeFetch(options: {
         executionPermitJti: "permit-001",
         claimOperationId: CLAIM_ID,
         reconciliationRequired: false,
+        ...(options.omitAdmissionReceipt ? {} : {
+          admissionReceipt: options.admissionReceipt ?? ADMISSION_RECEIPT,
+        }),
       });
     }
     if (path.endsWith("/state")) {
@@ -103,6 +134,8 @@ async function prepare(options: {
   renewFails?: boolean;
   stateLeaseCurrent?: boolean;
   verifyArtifacts?: boolean;
+  omitAdmissionReceipt?: boolean;
+  admissionReceipt?: unknown;
 } = {}) {
   const { fetchImpl, calls } = makeFetch(options);
   const session = await preparePlatformTaskExecutorSession({
@@ -160,6 +193,17 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     ]);
     await session.close();
     expect(session.state).toBe("handed-off");
+  });
+
+  it("rejects a claim response without the Ledger-owned Admission Receipt", async () => {
+    await expect(prepare({ omitAdmissionReceipt: true }))
+      .rejects.toMatchObject({ code: "EXECUTOR_CLAIM_RECEIPT_INVALID" });
+  });
+
+  it("rejects an Admission Receipt bound to another tenant", async () => {
+    await expect(prepare({
+      admissionReceipt: { ...ADMISSION_RECEIPT, tenantId: "tenant-other" },
+    })).rejects.toMatchObject({ code: "EXECUTOR_CLAIM_RECEIPT_INVALID" });
   });
 
   it("renews before the safety margin and keeps the same fencing generation", async () => {
