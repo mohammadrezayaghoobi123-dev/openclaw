@@ -145,8 +145,9 @@ function parseTask(value: unknown, scope: ExecutorScope): AdmittedTask {
   const bytes = new TextEncoder().encode(JSON.stringify(value)).byteLength;
   if (bytes < 2 || bytes > MAX_TASK_BYTES) throw new Error("Claim response Task exceeds the size limit.");
   assertIdentifier(value.taskId, "taskId");
+  const assignedExecutorId = value.executorId ?? value.assignedAgentId;
   if (value.tenantId !== scope.tenantId || value.projectId !== scope.projectId ||
-      value.executorId !== scope.executorId) {
+      assignedExecutorId !== scope.executorId) {
     throw new Error("Claim response scope does not match the configured Executor.");
   }
   if (value.state !== "SCHEDULED") throw new Error("Only SCHEDULED Tasks can be admitted.");
@@ -156,7 +157,7 @@ function parseTask(value: unknown, scope: ExecutorScope): AdmittedTask {
       value.description.length > 10_000) {
     throw new Error("Claim response Task content is invalid.");
   }
-  return value as AdmittedTask;
+  return { ...value, executorId: assignedExecutorId } as AdmittedTask;
 }
 
 export function parseClaimResponse(
