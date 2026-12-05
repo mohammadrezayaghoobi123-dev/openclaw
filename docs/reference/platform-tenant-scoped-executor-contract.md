@@ -27,7 +27,7 @@ No production, Gateway live state, user configuration, or deployed Scheduler is 
 | Local run lifecycle and tool execution | OpenClaw Agent Run Admission | Bind platform authority to the existing admitted-run lifecycle |
 | Audit provenance | OpenClaw audit owner | Record bounded metadata only; audit rows never authorize execution |
 
-There is one authority owner per decision. MCP Hub is a transport/contract adapter, not an authority owner. OpenClaw is an Executor, not a second Scheduler or Ledger.
+There is one authority owner per decision. The current Master-Brain-MCP-Hub is a Brain memory adapter, not the authenticated Ledger transport. OpenClaw is an Executor, not a second Scheduler or Ledger.
 
 ## Execution classes
 
