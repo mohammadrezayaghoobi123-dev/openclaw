@@ -77,7 +77,7 @@ The Gateway has no CORS, accepts bounded JSON only, rate-limits per worker, and 
 Executor transitions are deliberately restricted:
 - SCHEDULED -> RUNNING.
 - RUNNING -> VERIFYING, BLOCKED, FAILED, RETRY_WAIT.
-- VERIFYING -> BLOCKED, FAILED, RETRY_WAIT.
+- VERIFYING is a handoff state. The Ledger atomically clears the Executor Lease in the same transaction that persists the transition; the Executor cannot renew or transition after handoff.
 - COMPLETED is not an Executor operation. Independent review remains mandatory.
 
 An ambiguous claim response is retried only by sending the exact same claim request with the same claimOperationId. It is not a new Task creation or a new logical claim.
