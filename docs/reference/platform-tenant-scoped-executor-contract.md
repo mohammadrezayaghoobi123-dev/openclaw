@@ -67,7 +67,7 @@ The platform candidate exposes these bearer-authenticated HTTPS endpoints, separ
 - POST /v1/executor/claim
 - POST /v1/executor/renew
 - POST /v1/executor/release
-- POST /v1/executor/state
+- POST /v1/executor/state (single-use auth assertion consumed; no Task/Lease/Outbox business-state mutation)
 - POST /v1/executor/transition
 
 OpenClaw uses Authorization: Bearer oec1.<kid>.<secret>. The secret is unique per Executor and must be held only in the OpenClaw host secret store. The Gateway's OPENCLAW_EXECUTOR_CREDENTIALS config stores only a SHA-256 digest and a workerId mapping, with active, drain_only or revoked status. The shared MCP bearer is not an Executor credential. The Gateway keeps LEDGER_WORKER_ASSERTION_KEYS server-side and never returns a worker assertion to OpenClaw.
@@ -75,6 +75,7 @@ OpenClaw uses Authorization: Bearer oec1.<kid>.<secret>. The secret is unique pe
 The Gateway has no CORS, accepts bounded JSON only, rate-limits per worker, and fails closed if credential, Ledger binding, assertion keys or rate limiter are missing. A branch-only code guardrail currently limits leaseMs to 1,000–300,000 ms; the actual renewal cadence and safety margin remain staging-tuning work. No live credential has been provisioned and no deployed configuration has been changed.
 
 Executor transitions are deliberately restricted:
+- SCHEDULED -> RUNNING.
 - RUNNING -> VERIFYING, BLOCKED, FAILED, RETRY_WAIT.
 - VERIFYING -> BLOCKED, FAILED, RETRY_WAIT.
 - COMPLETED is not an Executor operation. Independent review remains mandatory.
