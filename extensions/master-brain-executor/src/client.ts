@@ -85,7 +85,7 @@ export function createExecutorApiClient(config: ExecutorConfig) {
   return {
     claim: (claimOperationId: string, signal?: AbortSignal) =>
       post("executor/v1/claim", { claimOperationId }, signal),
-    start: (input: { taskId: string; leaseGeneration: number; expectedVersion: number }, signal?: AbortSignal) =>
+    start: (input: { taskId: string; leaseGeneration: number; expectedVersion: number; claimOperationId: string }, signal?: AbortSignal) =>
       post("executor/v1/start", input, signal),
     renew: (input: { taskId: string; leaseGeneration: number }, signal?: AbortSignal) =>
       post("executor/v1/renew", input, signal),
