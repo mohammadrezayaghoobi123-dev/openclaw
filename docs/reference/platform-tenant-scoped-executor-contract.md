@@ -10,7 +10,7 @@ title: "Platform tenant-scoped executor contract"
 
 ## Status and scope
 
-This document defines the Model A contract: OpenClaw may execute a platform-owned Task only when a trusted host adapter has verified the platform's signed start permit and established a live, fenced lease authority. It is an integration contract, not evidence that the cross-repository adapter is already implemented.
+This document defines the Model A contract: OpenClaw may execute a platform-owned Task only after the Orchestrator Ledger has verified and consumed the TenantDirectory-signed start permit, committed the lease, and returned a scope-matched claim receipt through the authenticated Executor Gateway. OpenClaw then establishes a live, fenced lease authority. It is an integration contract, not evidence that the cross-repository adapter is already implemented.
 
 The contract preserves OpenClaw's existing Agent Run Admission as the sole owner of local run authority. It does not create a second generic admission system and does not turn audit provenance into authorization.
 
@@ -23,7 +23,7 @@ No production, Gateway live state, user configuration, or deployed Scheduler is 
 | Tenant and project membership | Master Brain TenantDirectory | Consume verified scope; never infer membership |
 | Task creation and idempotency | Platform Admission Authority / Orchestrator Ledger | Never create or re-admit a platform Task |
 | Task status, attempt, lease generation and settlement | Orchestrator Ledger | Consume lease facts; settle only with current fencing generation |
-| Signed start permit | Platform Admission Authority | Verify signature, issuer, audience, scope, time and digest claims through the trusted adapter |
+| Signed start permit | TenantDirectory issues; Orchestrator Ledger verifies and consumes | Never receive or forward the raw permit; accept only the resulting Ledger claim receipt from the authenticated Executor Gateway |
 | Local run lifecycle and tool execution | OpenClaw Agent Run Admission | Bind platform authority to the existing admitted-run lifecycle |
 | Audit provenance | OpenClaw audit owner | Record bounded metadata only; audit rows never authorize execution |
 
@@ -58,7 +58,7 @@ The TenantDirectory-to-Ledger esp1 claims are verified and consumed by the Ledge
 | `reconciliationRequired` | Must be false before execution; true means quarantine and reconcile first |
 
 
-The TenantDirectory signature and the Ledger's atomic claim transaction are the platform's proof of authorized lease creation. The OpenClaw adapter must verify the authenticated Ledger transport, ensure the claim receipt matches the exact request and Task payload, and confirm the lease is still current through the Ledger's lease-renewal protocol before model/tool work. A valid Directory signature, stored token, identifier, or unexpired timestamp alone is never authorization.
+The TenantDirectory signature and the Ledger's atomic claim transaction are the platform's proof of authorized lease creation. The OpenClaw adapter must authenticate the Executor Gateway HTTPS endpoint, ensure the claim receipt matches the exact request and Task payload, and confirm the lease is still current through the Gateway's lease-renewal protocol before model/tool work. A Directory signature, stored token, identifier, or unexpired timestamp alone is never authorization.
 
 ## Executor Gateway interface
 
@@ -136,7 +136,7 @@ The adapter must integrate at the host-owned command/run preparation boundary, b
 - delegated authority and source-current assertions
 - existing audit identity capture (which remains metadata/provenance only)
 
-The adapter's authority handle is an in-process capability backed by a verified permit and a live lease controller. It must be non-serializable, non-forgeable through public options, bound to one operational run instance, and invalid after close or lease loss.
+The adapter's authority handle is an in-process capability backed by a Ledger-verified claim receipt and a live lease controller. It must be non-serializable, non-forgeable through public options, bound to one operational run instance, and invalid after close or lease loss.
 
 No change to the generic audit envelope is authorized merely to carry platform Task claims. If a durable audit projection is needed, it must be a separate bounded metadata contract with an explicit retention/privacy review.
 
@@ -145,7 +145,7 @@ No change to the generic audit envelope is authorized merely to carry platform T
 1. LOCAL runs continue to work and cannot be upgraded by forged platform fields.
 2. PLATFORM_TASK without a host-issued handle is rejected before model invocation.
 3. Public Gateway/API/plugin ingress cannot construct or preserve the host-only handle.
-4. Valid signature with wrong issuer or audience is rejected.
+4. A Gateway claim receipt with a mismatched worker, tenant, project, Task, lease generation, or reconciliation flag is rejected.
 5. Expired, not-yet-valid, unknown-version and malformed permits are rejected.
 6. Tenant, project, Task, attempt, input hash or idempotency digest mismatch is rejected.
 7. Signature-valid but Ledger-revoked/stale lease is rejected.
