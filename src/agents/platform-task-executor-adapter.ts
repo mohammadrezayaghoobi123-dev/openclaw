@@ -337,6 +337,7 @@ export type PlatformTaskExecutorSessionOptions = {
   leaseMs: number;
   safetyMarginMs: number;
   agentId: string;
+  verifyArtifacts: (refs: string[], resultDigest: string, task: PlatformTaskExecutorTask) => Promise<boolean>;
   buildMessage: (task: PlatformTaskExecutorTask) => string;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -353,6 +354,8 @@ export class PlatformTaskExecutorSession {
   private readonly now: () => number;
   private readonly timers: TimerApi;
   private readonly safetyMarginMs: number;
+  private readonly leaseMs: number;
+  private readonly verifyArtifacts: (refs: string[], resultDigest: string, task: PlatformTaskExecutorTask) => Promise<boolean>;
   private leaseUntil: number;
   private stateValue: "active" | "handed-off" | "lost" | "closed" = "active";
   private timer?: TimerHandle;
@@ -364,6 +367,8 @@ export class PlatformTaskExecutorSession {
     task: PlatformTaskExecutorTask;
     leaseUntil: number;
     safetyMarginMs: number;
+    leaseMs: number;
+    verifyArtifacts: (refs: string[], resultDigest: string, task: PlatformTaskExecutorTask) => Promise<boolean>;
     now: () => number;
     timers: TimerApi;
     commandOptions: AgentCommandGatewayIngressOpts;
@@ -373,10 +378,12 @@ export class PlatformTaskExecutorSession {
     this.task = options.task;
     this.leaseUntil = options.leaseUntil;
     this.safetyMarginMs = options.safetyMarginMs;
+    this.leaseMs = options.leaseMs;
+    this.verifyArtifacts = options.verifyArtifacts;
     this.now = options.now;
     this.timers = options.timers;
-    this.commandOptions = options.commandOptions;
     this.signal = this.controller.signal;
+    this.commandOptions = Object.freeze({ ...options.commandOptions, abortSignal: this.signal });
   }
 
   get state(): "active" | "handed-off" | "lost" | "closed" {
@@ -418,7 +425,7 @@ export class PlatformTaskExecutorSession {
           projectId: this.claim.task.projectId,
           taskId: this.claim.task.taskId,
           leaseGeneration: this.claim.leaseGeneration,
-          leaseMs: Math.max(MIN_LEASE_MS, this.leaseUntil - this.now()),
+          leaseMs: this.leaseMs,
         });
         if (renewed.leaseUntil <= this.now() + this.safetyMarginMs) {
           throw new PlatformTaskExecutorError("EXECUTOR_LEASE_RENEWAL_TOO_SHORT");
@@ -500,6 +507,9 @@ export class PlatformTaskExecutorSession {
       throw new PlatformTaskExecutorError("RESULT_EXCEEDS_HASHING_LIMIT");
     }
     const resultDigest = createHash("sha256").update(encoded).digest("hex");
+    let verified = false;
+    try { verified = await this.verifyArtifacts(artifactRefs, resultDigest, this.task); } catch {}
+    if (!verified) throw new PlatformTaskExecutorError("DURABLE_RESULT_ARTIFACT_NOT_VERIFIED");
     await this.transition("VERIFYING", { resultDigest, artifactRefs });
   }
 
@@ -529,21 +539,12 @@ export class PlatformTaskExecutorSession {
         this.markLost();
       }
     }
-    if (this.stateValue === "active" || this.stateValue === "lost") {
+    if (this.stateValue === "active") {
+      this.markLost();
+    }
+    if (this.stateValue === "lost") {
       this.stateValue = "closed";
       this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_SESSION_CLOSED"));
-      if (this.stateValue === "closed" && this.claim.leaseGeneration > 0) {
-        try {
-          await this.client.release({
-            tenantId: this.claim.task.tenantId,
-            projectId: this.claim.task.projectId,
-            taskId: this.claim.task.taskId,
-            leaseGeneration: this.claim.leaseGeneration,
-          });
-        } catch {
-          // The Ledger Lease expires independently; do not claim a successful release.
-        }
-      }
     }
   }
 }
@@ -665,6 +666,8 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
       task,
       leaseUntil: state.lease.leaseUntil,
       safetyMarginMs: options.safetyMarginMs,
+      leaseMs: options.leaseMs,
+      verifyArtifacts: options.verifyArtifacts,
       now,
       timers,
       commandOptions: {
@@ -676,7 +679,6 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
         assertSourceCurrent: () => {
           session.assertSourceCurrent();
         },
-        abortSignal: undefined,
         runContext,
       },
     });
