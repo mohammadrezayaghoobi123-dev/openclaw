@@ -43,39 +43,34 @@ A public Gateway/API/plugin request cannot create `PLATFORM_TASK` authority by s
 
 The platform adapter accepts a signed permit only after signature verification against a configured, pinned issuer key set. The exact wire encoding and algorithm identifiers are owned by the platform contract and must be versioned there; OpenClaw must not guess or silently negotiate algorithms.
 
-The verified claims are:
+The TenantDirectory-to-Ledger `esp1` claims are verified and consumed by the Ledger, not by OpenClaw. The OpenClaw adapter receives the following Ledger claim receipt over its authenticated service channel:
 
 | Claim | Requirement |
 | --- | --- |
-| `contractVersion` | Exact supported version; unknown versions fail closed |
-| `issuer` | Exact configured Platform Admission Authority |
-| `audience` | Exact OpenClaw Executor identity |
-| `executionClass` | Literal `PLATFORM_TASK` |
-| `tenantId`, `projectId` | Canonical opaque identifiers; both required |
-| `taskId` | Immutable Ledger Task identity |
-| `attempt` | Positive bounded integer |
-| `leaseGeneration` | Monotonic fencing generation for this Task |
-| `leaseTokenDigest` | Digest only; raw lease token is not persisted or logged |
-| `idempotencyKeyDigest` | Digest matching the Ledger's immutable idempotency identity |
-| `inputHash` | Digest of the canonical Task input |
-| `issuedAt`, `notBefore`, `expiresAt` | Bounded timestamps; expiry and clock skew policy are explicit |
-| `permitId` | Unique replay identifier |
-| `capabilitySet` | Narrow allowlisted execution capabilities, not wildcard grants |
+| `claimOperationId` | Exact caller-generated logical claim operation ID |
+| `workerId` / `executorId` | Authenticated Executor identity; must match the request |
+| `tenantId`, `projectId`, `taskId` | Exact canonical Ledger scope |
+| `leaseGeneration` | Monotonic fencing generation returned by the committed Ledger Lease |
+| `leaseUntil` | Ledger-authoritative expiry time; not inferred from local wall clock |
+| `startReservationId` | Committed reservation identity |
+| `executionPermitJti` | JTI of the consumed TenantDirectory permit, for correlation only |
+| `task` / `taskDigest` | Canonical Task projection/digest matching the original claim request |
+| `reconciliationRequired` | Must be false before execution; true means quarantine and reconcile first |
+| `transportIdentity` | Authenticated service identity pinned to the Ledger endpoint |
 
-The signed permit is necessary but not sufficient. Before run admission, the trusted adapter must reconcile the permit against the authoritative Ledger and confirm the Task is still claimable by this Executor, the lease generation is current, and tenant/project/task/input/idempotency identities all match.
-
-A valid signature, stored token, identifier, or unexpired timestamp alone is never authorization.
+The TenantDirectory signature and the Ledger's atomic claim transaction are the platform's proof of authorized lease creation. The OpenClaw adapter must verify the authenticated Ledger transport, ensure the claim receipt matches the exact request and Task payload, and confirm the lease is still current through the Ledger's lease-renewal protocol before model/tool work. A valid Directory signature, stored token, identifier, or unexpired timestamp alone is never authorization.
 
 ## Lease and fencing lifecycle
 
-1. **Verify:** validate signature, issuer, audience, version, time bounds, claim schema, tenant/project scope and input digests.
-2. **Reconcile:** perform an online Ledger check before any model/tool work. Offline or cached-only admission is forbidden.
-3. **Bind:** create a host-only, non-serializable platform authority handle and attach it to the existing OpenClaw prepared run. Public ingress cannot manufacture or clone this handle.
-4. **Admit once:** call the existing Agent Run Admission once. Retries and model fallbacks reuse the same admitted context and Task attempt; they do not mint new platform authority.
-5. **Maintain:** a trusted lease controller renews the lease before its safety margin. It publishes current authority locally and aborts the run if renewal fails beyond the bounded grace period, the Ledger revokes the lease, or the generation is superseded.
-6. **Fence:** every write-capable tool/side-effect boundary checks the current admitted-run authority and abort signal. A lost or superseded lease prevents new side effects. Work already in progress may finish only where the existing OpenClaw cancellation contract permits; it cannot settle as current.
-7. **Settle:** completion/failure/unknown is submitted with Task ID, attempt and lease generation. The Ledger atomically rejects stale generations. OpenClaw never marks the Ledger Task complete from local process state alone.
-8. **Close:** on terminal outcome, error, cancellation, timeout, Gateway shutdown or lease loss, close the existing admitted context, stop renewals, and release local resources. Lease release/settlement is idempotent and fenced.
+1. **Authenticate:** connect to the pinned Ledger API using a host-held Executor credential; public Gateway/plugin ingress cannot supply or override it.
+2. **Claim:** submit the exact tenant/project/worker/claimOperationId request. The Ledger performs its existing TenantDirectory `esp1` verification and atomically consumes the permit while writing the Lease generation.
+3. **Verify receipt:** accept only a successful Ledger claim receipt returned on the authenticated channel. Match worker ID, claimOperationId, tenant/project/task, Task digest, start reservation, generation and lease expiry. Reject a receipt marked `reconciliationRequired`.
+4. **Bind:** create a host-only, non-serializable platform authority handle and attach it to the existing OpenClaw prepared run. Public ingress cannot manufacture or clone this handle.
+5. **Admit once:** call the existing Agent Run Admission once. Retries and model fallbacks reuse the same admitted context and Task attempt; they do not mint a second Task claim.
+6. **Maintain:** a trusted lease controller renews the lease before its safety margin using the same authenticated Executor identity and fencing generation. It publishes current authority locally and aborts the run if renewal fails beyond the bounded grace period, the Ledger revokes the lease, or the generation is superseded.
+7. **Fence:** every write-capable tool/side-effect boundary checks the current admitted-run authority and abort signal. A lost or superseded lease prevents new side effects. Work already in progress may finish only where the existing OpenClaw cancellation contract permits; it cannot settle as current.
+8. **Settle:** completion/failure/unknown is submitted with Task ID, tenant/project, worker ID and lease generation. The Ledger atomically rejects stale generations. OpenClaw never marks the Ledger Task complete from local process state alone.
+9. **Close:** on terminal outcome, error, cancellation, timeout, Gateway shutdown or lease loss, close the existing admitted context, stop renewals, and release local resources. Lease release/settlement is idempotent and fenced.
 
 The lease controller must not hold an unbounded process-local lock, create an independent Task queue, or retry a Task creation operation after an ambiguous commit.
 
