@@ -1,0 +1,36 @@
+{
+  "id": "master-brain-executor",
+  "name": "Master Brain Executor",
+  "description": "Executes Ledger-claimed tasks for one fixed Tenant/Project scope.",
+  "activation": {
+    "onStartup": true
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "enabled",
+      "endpoint",
+      "executorId",
+      "tenantId",
+      "projectId",
+      "tokenEnv",
+      "agentId",
+      "pollIntervalMs",
+      "heartbeatIntervalMs",
+      "maxTaskDurationMs"
+    ],
+    "properties": {
+      "enabled": { "type": "boolean", "const": true },
+      "endpoint": { "type": "string", "minLength": 8, "maxLength": 512, "format": "uri" },
+      "executorId": { "type": "string", "minLength": 1, "maxLength": 160 },
+      "tenantId": { "type": "string", "minLength": 1, "maxLength": 160 },
+      "projectId": { "type": "string", "minLength": 1, "maxLength": 160 },
+      "tokenEnv": { "type": "string", "pattern": "^[A-Z_][A-Z0-9_]*$", "maxLength": 80 },
+      "agentId": { "type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$" },
+      "pollIntervalMs": { "type": "integer", "minimum": 5000, "maximum": 300000 },
+      "heartbeatIntervalMs": { "type": "integer", "minimum": 10000, "maximum": 60000 },
+      "maxTaskDurationMs": { "type": "integer", "minimum": 60000, "maximum": 3600000 }
+    }
+  }
+}
