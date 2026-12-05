@@ -39,9 +39,9 @@ Every run is explicitly one of:
 
 A public Gateway/API/plugin request cannot create `PLATFORM_TASK` authority by supplying JSON fields, headers, an audit envelope, an execution identity token, or a Task ID.
 
-## Versioned start-permit contract
+## Ledger claim-receipt contract
 
-The platform adapter accepts a signed permit only after signature verification against a configured, pinned issuer key set. The exact wire encoding and algorithm identifiers are owned by the platform contract and must be versioned there; OpenClaw must not guess or silently negotiate algorithms.
+The OpenClaw adapter does not accept or verify the TenantDirectory permit directly. The current platform protocol verifies that permit inside the Ledger, then returns a committed claim receipt over the authenticated Ledger service channel.
 
 The TenantDirectory-to-Ledger `esp1` claims are verified and consumed by the Ledger, not by OpenClaw. The OpenClaw adapter receives the following Ledger claim receipt over its authenticated service channel:
 
@@ -54,9 +54,9 @@ The TenantDirectory-to-Ledger `esp1` claims are verified and consumed by the Led
 | `leaseUntil` | Ledger-authoritative expiry time; not inferred from local wall clock |
 | `startReservationId` | Committed reservation identity |
 | `executionPermitJti` | JTI of the consumed TenantDirectory permit, for correlation only |
-| `task` / `taskDigest` | Canonical Task projection/digest matching the original claim request |
+| `task` | Canonical Task projection whose tenant/project/task/executor fields match the claim request; compare the canonical projection digest locally when the caller supplied an expected digest |
 | `reconciliationRequired` | Must be false before execution; true means quarantine and reconcile first |
-| `transportIdentity` | Authenticated service identity pinned to the Ledger endpoint |
+
 
 The TenantDirectory signature and the Ledger's atomic claim transaction are the platform's proof of authorized lease creation. The OpenClaw adapter must verify the authenticated Ledger transport, ensure the claim receipt matches the exact request and Task payload, and confirm the lease is still current through the Ledger's lease-renewal protocol before model/tool work. A valid Directory signature, stored token, identifier, or unexpired timestamp alone is never authorization.
 
