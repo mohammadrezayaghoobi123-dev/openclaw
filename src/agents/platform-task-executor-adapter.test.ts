@@ -68,18 +68,25 @@ function makeFetch(options: {
   admissionReceipt?: unknown;
   stateAdmissionReceipt?: unknown;
   verifyArtifactsThrows?: boolean;
+  claimResponseLostOnce?: boolean;
 } = {}) {
   const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
   let stateReads = 0;
+  let claimCalls = 0;
   const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(String(input)).pathname;
     const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
     calls.push({ path, body });
 
     if (path.endsWith("/claim")) {
+      claimCalls += 1;
+      if (options.claimResponseLostOnce && claimCalls === 1) {
+        // The Ledger accepted and committed this Claim, but the response was lost in transit.
+        throw new TypeError("connection closed after Ledger commit");
+      }
       return Response.json({
         claimed: true,
-        replay: false,
+        replay: claimCalls > 1,
         workerId: WORKER,
         task: task("SCHEDULED", 1),
         leaseGeneration: 4,
@@ -207,6 +214,26 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     ]);
     await session.close();
     expect(session.state).toBe("handed-off");
+  });
+
+
+  it("replays the exact same Ledger Claim operation after the response is lost", async () => {
+    const { session, calls } = await prepare({ claimResponseLostOnce: true });
+    const claims = calls.filter(call => call.path === "/v1/executor/claim");
+    expect(claims).toHaveLength(2);
+    expect(claims[0].body).toEqual({
+      tenantId: TENANT,
+      projectId: PROJECT,
+      taskId: TASK,
+      claimOperationId: CLAIM_ID,
+      leaseMs: 30_000,
+    });
+    expect(claims[1].body).toEqual(claims[0].body);
+    expect(session.claim.replay).toBe(true);
+    expect(session.claim.leaseGeneration).toBe(4);
+    expect(session.claim.startReservationId).toBe("reservation-001");
+    expect(session.claim.admissionReceipt).toEqual(ADMISSION_RECEIPT);
+    await session.close();
   });
 
   it("rejects a claim response without the Ledger-owned Admission Receipt", async () => {
