@@ -103,6 +103,7 @@ function makeFetch(options: {
           leaseUntil: Date.now() + 30_000,
           startReservationId: "reservation-001",
           executionPermitJti: "permit-001",
+          admissionReceipt: options.admissionReceipt ?? ADMISSION_RECEIPT,
         },
         leaseCurrent: stateReads <= 2 ? true : (options.stateLeaseCurrent ?? true),
       });
@@ -172,14 +173,19 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     session.assertSourceCurrent();
 
     const facts = getAgentCommandAdmissionFacts(session.commandOptions.runContext);
+    expect(session.commandOptions.platformTaskExecutionAuthority).toBeDefined();
+    expect(session.commandOptions.abortSignal).toBe(
+      session.commandOptions.platformTaskExecutionAuthority?.signal,
+    );
     expect(facts).toMatchObject({
       runId: session.commandOptions.runId,
       agentId: "main",
       ingress: { kind: "task", boundary: "platform-task-executor", state: "present" },
       runtime: { kind: "gateway" },
       invoker: { state: "present", kind: "agent", rawPrincipalRef: "worker:" + WORKER },
-      assurance: [{ kind: "worker-admission", strength: "cryptographic" }],
+      applicableGrants: [],
     });
+    expect(facts?.assurance ?? []).toEqual([]);
 
     const result = await session.run({} as Parameters<typeof agentCommandFromGatewayIngress>[1]);
     expect(result).toMatchObject({ answer: "result" });
@@ -255,12 +261,25 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     await session.close();
   });
 
-  it("blocks a run closed without a durable result", async () => {
+  it("keeps a run outcome UNKNOWN when it closes without a durable result", async () => {
     const { session, calls } = await prepare();
     await session.close();
-    expect(session.state).toBe("handed-off");
-    expect(calls.filter(call => call.path === "/v1/executor/transition").at(-1)?.body)
-      .toMatchObject({ nextState: "BLOCKED", evidence: { reasonCode: "EXECUTOR_CLOSED_WITHOUT_RESULT" } });
+    expect(session.state).toBe("unknown");
+    expect(calls.filter(call =>
+      call.path === "/v1/executor/transition" && call.body.nextState === "BLOCKED",
+    )).toHaveLength(0);
+  });
+
+  it("keeps an ambiguous runtime failure UNKNOWN instead of recording BLOCKED", async () => {
+    const { session, calls } = await prepare();
+    vi.mocked(agentCommandFromGatewayIngress).mockRejectedValueOnce(new Error("runtime transport lost"));
+    await expect(session.run({} as Parameters<typeof agentCommandFromGatewayIngress>[1]))
+      .rejects.toThrow("runtime transport lost");
+    expect(session.state).toBe("unknown");
+    expect(calls.filter(call =>
+      call.path === "/v1/executor/transition" && call.body.nextState === "BLOCKED",
+    )).toHaveLength(0);
+    expect(calls.some(call => call.path === "/v1/executor/release")).toBe(false);
   });
 
   it("rejects non-HTTPS endpoints and never accepts a caller-selected worker identity", async () => {

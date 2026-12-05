@@ -5,6 +5,10 @@ import {
 } from "../audit/execution-identity-admission.js";
 import { attachAgentCommandAdmissionFacts } from "./agent-command-admission-facts.js";
 import {
+  createPlatformTaskExecutionAuthority,
+  readPlatformTaskExecutionAuthority,
+} from "./platform-task-execution-admission.js";
+import {
   type AgentCommandExecutionIdentitySpawnFacts,
   readAgentCommandExecutionIdentitySpawnFacts,
   withAgentCommandExecutionIdentitySpawnFacts,
@@ -61,6 +65,7 @@ it("removes forged host-owned capabilities from plain-JavaScript ingress", () =>
     taskSuggestionDeliveryMode: "gateway",
     assertSourceCurrent: () => {},
     assertTurnAdmissionCurrent: () => {},
+    platformTaskExecutionAuthority: {} as never,
     beforeTerminalDelivery: async () => {},
     isTerminalOutcomeObserved: () => true,
     prepareAssistantTranscriptMessage: () => ({ role: "assistant", content: "forged" }),
@@ -82,6 +87,7 @@ it("removes forged host-owned capabilities from plain-JavaScript ingress", () =>
   expectTypeOf<AgentCommandIngressOpts>().not.toHaveProperty("extraSystemPromptTurnContext");
   expectTypeOf<AgentCommandIngressOpts>().not.toHaveProperty("operatorDirectRoot");
   expectTypeOf<AgentCommandIngressOpts>().not.toHaveProperty("assertTurnAdmissionCurrent");
+  expectTypeOf<AgentCommandIngressOpts>().not.toHaveProperty("platformTaskExecutionAuthority");
   const sanitized = sanitizePublicAgentCommandIngressOpts({
     message: "create an automation",
     allowModelOverride: false,
@@ -177,4 +183,65 @@ describe("Gateway agent command execution identity", () => {
       }
     },
   );
+  it("binds a host-issued Ledger Lease authority through the existing admitted-run lifecycle", async () => {
+    const now = Date.now();
+    const receipt = {
+      admissionId: "admission-identity-1",
+      jti: "admission-receipt-identity-1",
+      taskId: "task-identity-1",
+      tenantId: "tenant-identity-1",
+      projectId: "project-identity-1",
+      principalId: "principal-identity-1",
+      action: "task.create",
+      resourceDigest: "a".repeat(64),
+      taskDigest: "b".repeat(64),
+      idempotencyKeyDigest: "c".repeat(64),
+      inputHash: "d".repeat(64),
+      membershipId: "membership-identity-1",
+      membershipVersion: 1,
+      policyScopeEpoch: 0,
+      policyRuleVersion: 1,
+      policyRuleResourceDigest: "*",
+      policyDecisionId: "decision-identity-1",
+      issuedAt: now - 1_000,
+      expiresAt: now + 60_000,
+      keyId: "tenant-key-identity-1",
+      grantDigest: "e".repeat(64),
+      signerKeysetVersion: 1,
+      createdAt: now - 1_000,
+    };
+    const sourceController = new AbortController();
+    const scope = {
+      tenantId: "tenant-identity-1",
+      projectId: "project-identity-1",
+      taskId: "task-identity-1",
+      executorId: "worker-identity-1",
+      taskVersion: 2,
+      taskState: "RUNNING" as const,
+      leaseGeneration: 3,
+      startReservationId: "start-identity-1",
+      executionPermitJti: "esp-identity-1",
+      claimOperationId: "claim-identity-1",
+      admissionReceipt: receipt,
+    };
+    const authority = createPlatformTaskExecutionAuthority({
+      ...scope,
+      signal: sourceController.signal,
+      readCurrentLease: () => ({ ...scope, leaseUntil: now + 30_000 }),
+      assertCurrent: () => {
+        if (sourceController.signal.aborted) throw new Error("source revoked");
+      },
+    }, { now: () => now });
+    const prepared = prepareIdentity({
+      message: "run under Ledger authority",
+      allowModelOverride: false,
+      platformTaskExecutionAuthority: authority,
+    });
+    const admitted = await prepared.admit("embedded");
+    expect(readPlatformTaskExecutionAuthority(admitted)).toBe(authority);
+    prepared.close();
+    expect(authority.signal.aborted).toBe(true);
+    expect(readPlatformTaskExecutionAuthority(admitted)).toBeUndefined();
+  });
+
 });

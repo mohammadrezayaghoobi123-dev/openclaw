@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { agentCommandFromGatewayIngress } from "./agent-command.js";
 import { attachAgentCommandAdmissionFacts } from "./agent-command-admission-facts.js";
+import {
+  createPlatformTaskExecutionAuthority,
+  validatePlatformTaskAdmissionReceipt,
+  type PlatformTaskAdmissionReceipt,
+  type PlatformTaskExecutionAuthority,
+} from "./platform-task-execution-admission.js";
 import { createOperationalRunInstanceRef } from "./operational-run-instance.js";
 import type { AgentCommandGatewayIngressOpts } from "./command/types.js";
 
@@ -35,6 +41,7 @@ export type PlatformTaskExecutorClaim = Readonly<{
   startReservationId: string;
   executionPermitJti: string;
   claimOperationId: string;
+  admissionReceipt: PlatformTaskAdmissionReceipt;
   reconciliationRequired: false;
 }>;
 
@@ -47,6 +54,7 @@ type ExecutorStateReceipt = {
     leaseUntil: number;
     startReservationId: string;
     executionPermitJti: string;
+    admissionReceipt: PlatformTaskAdmissionReceipt;
   } | null;
   leaseCurrent: boolean;
 };
@@ -246,28 +254,54 @@ export class PlatformTaskExecutorClient {
       throw new PlatformTaskExecutorError("EXECUTOR_CLAIM_RECEIPT_INVALID");
     }
     assertTaskIdentity(result.task, { ...input, workerId: this.workerId });
+    let admissionReceipt: PlatformTaskAdmissionReceipt;
+    try {
+      admissionReceipt = validatePlatformTaskAdmissionReceipt(result.admissionReceipt, input);
+    } catch {
+      throw new PlatformTaskExecutorError("EXECUTOR_CLAIM_RECEIPT_INVALID");
+    }
     if (!["SCHEDULED", "RUNNING"].includes(result.task.state)) {
       throw new PlatformTaskExecutorError("TASK_NOT_EXECUTABLE");
     }
     if (result.task.state === "RUNNING" && !result.replay) {
       throw new PlatformTaskExecutorError("TASK_REQUIRES_RECONCILIATION");
     }
-    return result;
+    return Object.freeze({ ...result, admissionReceipt });
   }
 
-  async state(scope: { tenantId: string; projectId: string; taskId: string }): Promise<ExecutorStateReceipt> {
+  async state(
+    scope: { tenantId: string; projectId: string; taskId: string },
+    expectedAdmissionReceipt?: PlatformTaskAdmissionReceipt,
+  ): Promise<ExecutorStateReceipt> {
     const result = await this.request<ExecutorStateReceipt>("state", scope);
     if (
       result.read !== true ||
       result.workerId !== this.workerId ||
       !result.task ||
-      !result.lease ||
-      !Number.isSafeInteger(result.lease.leaseGeneration) ||
-      !Number.isSafeInteger(result.lease.leaseUntil)
+      (result.lease !== null && (
+        !Number.isSafeInteger(result.lease.leaseGeneration) ||
+        !Number.isSafeInteger(result.lease.leaseUntil) ||
+        !validIdentifier(result.lease.startReservationId) ||
+        !validIdentifier(result.lease.executionPermitJti)
+      ))
     ) {
       throw new PlatformTaskExecutorError("EXECUTOR_STATE_RECEIPT_INVALID");
     }
     assertTaskIdentity(result.task, { ...scope, workerId: this.workerId });
+    if (result.lease) {
+      try {
+        const receipt = validatePlatformTaskAdmissionReceipt(result.lease.admissionReceipt, scope);
+        if (
+          expectedAdmissionReceipt &&
+          stableJson(receipt) !== stableJson(expectedAdmissionReceipt)
+        ) {
+          throw new Error("Admission Receipt changed during Lease reconciliation.");
+        }
+        result = { ...result, lease: { ...result.lease, admissionReceipt: receipt } };
+      } catch {
+        throw new PlatformTaskExecutorError("EXECUTOR_STATE_RECEIPT_INVALID");
+      }
+    }
     return result;
   }
 
@@ -357,7 +391,8 @@ export class PlatformTaskExecutorSession {
   private readonly leaseMs: number;
   private readonly verifyArtifacts: (refs: string[], resultDigest: string, task: PlatformTaskExecutorTask) => Promise<boolean>;
   private leaseUntil: number;
-  private stateValue: "active" | "handed-off" | "lost" | "closed" = "active";
+  private stateValue: "active" | "handed-off" | "lost" | "unknown" | "closed" = "active";
+  private executionAuthority?: PlatformTaskExecutionAuthority;
   private timer?: TimerHandle;
   private renewing?: Promise<void>;
 
@@ -383,10 +418,36 @@ export class PlatformTaskExecutorSession {
     this.now = options.now;
     this.timers = options.timers;
     this.signal = this.controller.signal;
-    this.commandOptions = Object.freeze({ ...options.commandOptions, abortSignal: this.signal });
+    if (this.task.state !== "RUNNING") {
+      throw new PlatformTaskExecutorError("TASK_NOT_EXECUTABLE");
+    }
+    const authorityScope = {
+      tenantId: this.task.tenantId,
+      projectId: this.task.projectId,
+      taskId: this.task.taskId,
+      executorId: this.claim.workerId,
+      taskVersion: this.task.version,
+      taskState: "RUNNING" as const,
+      leaseGeneration: this.claim.leaseGeneration,
+      startReservationId: this.claim.startReservationId,
+      executionPermitJti: this.claim.executionPermitJti,
+      claimOperationId: this.claim.claimOperationId,
+      admissionReceipt: this.claim.admissionReceipt,
+    };
+    this.executionAuthority = createPlatformTaskExecutionAuthority({
+      ...authorityScope,
+      signal: this.signal,
+      readCurrentLease: () => ({ ...authorityScope, leaseUntil: this.leaseUntil }),
+      assertCurrent: this.assertSourceCurrent,
+    }, { now: this.now });
+    this.commandOptions = Object.freeze({
+      ...options.commandOptions,
+      abortSignal: this.executionAuthority.signal,
+      platformTaskExecutionAuthority: this.executionAuthority,
+    });
   }
 
-  get state(): "active" | "handed-off" | "lost" | "closed" {
+  get state(): "active" | "handed-off" | "lost" | "unknown" | "closed" {
     return this.stateValue;
   }
 
@@ -438,7 +499,7 @@ export class PlatformTaskExecutorSession {
             tenantId: this.claim.task.tenantId,
             projectId: this.claim.task.projectId,
             taskId: this.claim.task.taskId,
-          });
+          }, this.claim.admissionReceipt);
           if (
             state.leaseCurrent &&
             state.lease?.leaseGeneration === this.claim.leaseGeneration &&
@@ -450,7 +511,8 @@ export class PlatformTaskExecutorSession {
             return;
           }
         } catch {
-          // UNKNOWN remains fail-closed; do not extend local authority.
+          this.markUnknown();
+          return;
         }
         this.markLost();
       } finally {
@@ -466,6 +528,16 @@ export class PlatformTaskExecutorSession {
     if (this.timer) this.timers.clearTimeout(this.timer);
     this.timer = undefined;
     this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_LEASE_LOST"));
+    this.executionAuthority?.close();
+  }
+
+  private markUnknown(): void {
+    if (this.stateValue !== "active") return;
+    this.stateValue = "unknown";
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_OUTCOME_UNKNOWN"));
+    this.executionAuthority?.close();
   }
 
   private async transition(nextState: "VERIFYING" | "BLOCKED" | "FAILED" | "RETRY_WAIT", evidence: Record<string, unknown>): Promise<void> {
@@ -484,7 +556,7 @@ export class PlatformTaskExecutorSession {
     try {
       result = await this.client.transition(input);
     } catch {
-      // A lost response is UNKNOWN. Reconcile the exact Task and Lease before retrying.
+      // Reconcile the exact task, fencing generation, and immutable Receipt.
     }
 
     if (!result?.updated || result.task?.state !== nextState ||
@@ -495,9 +567,9 @@ export class PlatformTaskExecutorSession {
           tenantId: this.claim.task.tenantId,
           projectId: this.claim.task.projectId,
           taskId: this.claim.task.taskId,
-        });
+        }, this.claim.admissionReceipt);
       } catch {
-        this.markLost();
+        this.markUnknown();
         throw new PlatformTaskExecutorError("EXECUTOR_TRANSITION_OUTCOME_UNKNOWN");
       }
       if (
@@ -520,7 +592,7 @@ export class PlatformTaskExecutorSession {
       try {
         result = await this.client.transition(input);
       } catch {
-        this.markLost();
+        this.markUnknown();
         throw new PlatformTaskExecutorError("EXECUTOR_TRANSITION_OUTCOME_UNKNOWN");
       }
       if (!result.updated || result.task?.state !== nextState ||
@@ -537,6 +609,7 @@ export class PlatformTaskExecutorSession {
     this.timer = undefined;
     this.stateValue = "handed-off";
     this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_HANDOFF"));
+    this.executionAuthority?.close();
   }
 
   async submitResult(result: unknown, artifactRefs: string[]): Promise<void> {
@@ -574,28 +647,24 @@ export class PlatformTaskExecutorSession {
       this.assertSourceCurrent();
       return result;
     } catch (error) {
-      await this.close();
+      this.markUnknown();
       throw error;
     }
   }
 
   async close(): Promise<void> {
-    if (this.stateValue === "closed" || this.stateValue === "handed-off") return;
+    if (this.stateValue === "closed" || this.stateValue === "handed-off" ||
+        this.stateValue === "unknown") return;
     if (this.timer) this.timers.clearTimeout(this.timer);
     this.timer = undefined;
     if (this.stateValue === "active") {
-      try {
-        await this.transition("BLOCKED", { reasonCode: "EXECUTOR_CLOSED_WITHOUT_RESULT" });
-      } catch {
-        this.markLost();
-      }
-    }
-    if (this.stateValue === "active") {
-      this.markLost();
+      this.markUnknown();
+      return;
     }
     if (this.stateValue === "lost") {
       this.stateValue = "closed";
       this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_SESSION_CLOSED"));
+      this.executionAuthority?.close();
     }
   }
 }
@@ -639,10 +708,11 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
       tenantId: options.tenantId,
       projectId: options.projectId,
       taskId: options.taskId,
-    });
+    }, claim.admissionReceipt);
     if (
+      !state.lease ||
       !state.leaseCurrent ||
-      state.lease?.leaseGeneration !== claim.leaseGeneration ||
+      state.lease.leaseGeneration !== claim.leaseGeneration ||
       state.lease.leaseUntil <= now()
     ) {
       throw new PlatformTaskExecutorError("PLATFORM_TASK_LEASE_NOT_CURRENT");
@@ -669,7 +739,7 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
           tenantId: options.tenantId,
           projectId: options.projectId,
           taskId: options.taskId,
-        });
+        }, claim.admissionReceipt);
         if (
           state.task.state === "RUNNING" &&
           state.leaseCurrent &&
@@ -688,7 +758,7 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
               tenantId: options.tenantId,
               projectId: options.projectId,
               taskId: options.taskId,
-            });
+            }, claim.admissionReceipt);
             if (
               state.task.state !== "RUNNING" ||
               !state.leaseCurrent ||
@@ -714,10 +784,11 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
       tenantId: options.tenantId,
       projectId: options.projectId,
       taskId: options.taskId,
-    });
+    }, claim.admissionReceipt);
     if (
+      !state.lease ||
       !state.leaseCurrent ||
-      state.lease?.leaseGeneration !== claim.leaseGeneration ||
+      state.lease.leaseGeneration !== claim.leaseGeneration ||
       state.task.state !== "RUNNING" ||
       state.lease.leaseUntil <= now()
     ) {
@@ -734,11 +805,6 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
       runtime: { kind: "gateway" },
       invoker: { state: "present", kind: "agent", rawPrincipalRef: "worker:" + options.workerId },
       applicableGrants: [],
-      assurance: [{
-        kind: "worker-admission",
-        rawEvidenceRef: "ledger-start-reservation:" + claim.startReservationId,
-        strength: "cryptographic",
-      }],
     });
     const message = options.buildMessage(task);
     if (typeof message !== "string" || message.length < 1 || message.length > 64_000) {

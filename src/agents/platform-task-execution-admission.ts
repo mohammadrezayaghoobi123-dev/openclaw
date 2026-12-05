@@ -190,6 +190,13 @@ function readAdmissionReceipt(
   ) as unknown as PlatformTaskAdmissionReceipt);
 }
 
+export function validatePlatformTaskAdmissionReceipt(
+  value: unknown,
+  scope: Pick<PlatformTaskExecutionScope, "tenantId" | "projectId" | "taskId">,
+): PlatformTaskAdmissionReceipt {
+  return readAdmissionReceipt(value as PlatformTaskAdmissionReceipt, scope);
+}
+
 function receiptMatches(
   expected: PlatformTaskAdmissionReceipt,
   actual: PlatformTaskAdmissionReceipt,
