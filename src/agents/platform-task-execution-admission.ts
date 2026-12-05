@@ -50,7 +50,7 @@ export type PlatformTaskAdmissionReceipt = Readonly<{
   tenantId: string;
   projectId: string;
   principalId: string;
-  action: string;
+  action: "task.create";
   resourceDigest: string;
   taskDigest: string;
   idempotencyKeyDigest: string;
@@ -157,13 +157,7 @@ function readAdmissionReceipt(
   ) {
     throw new Error("Platform task Admission Receipt scope mismatch.");
   }
-  if (
-    typeof value.action !== "string" ||
-    value.action.length < 1 ||
-    value.action.length > 128 ||
-    value.action.trim() !== value.action ||
-    /[\u0000-\u001f\u007f]/.test(value.action)
-  ) {
+  if (value.action !== "task.create") {
     throw new TypeError("Platform task Admission Receipt action is invalid.");
   }
   for (const field of ["resourceDigest", "taskDigest", "idempotencyKeyDigest", "inputHash", "grantDigest"] as const) {
