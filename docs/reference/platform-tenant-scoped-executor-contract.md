@@ -115,13 +115,13 @@ The lease controller must not hold an unbounded process-local lock, create an in
 
 | Threat | Required control | Fail-closed result |
 | --- | --- | --- |
-| Forged Task/tenant fields | Host-only verified permit handle; public ingress strips authority fields | Reject before run admission |
+| Forged Task/tenant fields | Host-only Ledger-verified claim-receipt handle; public ingress strips authority fields | Reject before run admission |
 | Cross-tenant confused deputy | Exact scope equality at permit, Ledger and tool boundary | Reject; no fallback scope |
 | Permit replay | Unique permit ID plus Ledger claim state and idempotency identity | Reject duplicate/stale claim |
 | Lease expiry/revocation | Renewal controller, local abort and monotonic fencing generation | Stop new side effects; stale settlement rejected |
 | Stale worker after reassignment | Ledger generation check at every write/settlement | Reject stale generation |
 | Ambiguous start/commit | UNKNOWN quarantine and read-only reconciliation | No second Task creation |
-| Executor crash/restart | New process must reacquire a current permit/lease from Ledger | No replay from local cached token |
+| Executor crash/restart | New process must reacquire a current claim receipt/lease through the Executor Gateway | No replay from local cached token |
 | Clock skew | Explicit bounded skew and online Ledger time/lease checks | Reject outside policy |
 | Capability escalation | Narrow allowlisted capability set bound into signed claims | Reject unknown/wildcard capability |
 | Audit record mistaken for authority | Separate authorization handle from audit evidence | Audit data cannot admit a run |
@@ -148,7 +148,7 @@ No change to the generic audit envelope is authorized merely to carry platform T
 4. A Gateway claim receipt with a mismatched worker, tenant, project, Task, lease generation, or reconciliation flag is rejected.
 5. Expired, not-yet-valid, unknown-version and malformed permits are rejected.
 6. Tenant, project, Task, attempt, input hash or idempotency digest mismatch is rejected.
-7. Signature-valid but Ledger-revoked/stale lease is rejected.
+7. A previously valid claim receipt whose lease has been revoked, expired, or superseded is rejected.
 8. Two concurrent claims for one Task cannot both acquire the same current generation.
 9. Lease renewal failure aborts before the next write-capable tool action.
 10. Lease generation N cannot settle after generation N+1 is issued.
