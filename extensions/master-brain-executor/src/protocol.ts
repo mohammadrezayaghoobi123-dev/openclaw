@@ -23,20 +23,22 @@ export type ExecutorConfig = ExecutorScope & Readonly<{
   maxTaskDurationMs: number;
 }>;
 
-export type AdmittedTask = Readonly<{
+export type TaskProjection = Readonly<{
   taskId: string;
   tenantId: string;
   projectId: string;
   executorId: string;
-  state: "SCHEDULED";
+  state: string;
   version: number;
   title: string;
   description: string;
   [key: string]: unknown;
 }>;
 
+export type AdmittedTask = TaskProjection & Readonly<{ state: "SCHEDULED" }>;
+
 export type ClaimReceipt = Readonly<{
-  task: AdmittedTask;
+  task: TaskProjection;
   workerId: string;
   leaseGeneration: number;
   leaseUntil: number;
@@ -219,7 +221,7 @@ export function buildRunIdempotencyKey(
   return "mb-exec-" + buildTaskSessionKey(scope, taskId, leaseGeneration).split(":").at(-1);
 }
 
-export function buildTaskPrompt(task: AdmittedTask, scope: ExecutorScope): string {
+export function buildTaskPrompt(task: TaskProjection, scope: ExecutorScope): string {
   assertNoSensitiveFields(task);
   return [
     "Execute the following admitted Master Brain Task within the configured OpenClaw project workspace.",
