@@ -48,7 +48,7 @@ The TenantDirectory-to-Ledger esp1 claims are verified and consumed by the Ledge
 | Claim | Requirement |
 | --- | --- |
 | `claimOperationId` | Exact caller-generated logical claim operation ID |
-| `workerId` / `executorId` | Authenticated Executor identity; must match the request |
+| `workerId` / `executorId` | Executor identity derived from the Gateway credential map; never selected by request body |
 | `tenantId`, `projectId`, `taskId` | Exact canonical Ledger scope |
 | `leaseGeneration` | Monotonic fencing generation returned by the committed Ledger Lease |
 | `leaseUntil` | Ledger-authoritative expiry time; not inferred from local wall clock |
@@ -59,6 +59,27 @@ The TenantDirectory-to-Ledger esp1 claims are verified and consumed by the Ledge
 
 
 The TenantDirectory signature and the Ledger's atomic claim transaction are the platform's proof of authorized lease creation. The OpenClaw adapter must verify the authenticated Ledger transport, ensure the claim receipt matches the exact request and Task payload, and confirm the lease is still current through the Ledger's lease-renewal protocol before model/tool work. A valid Directory signature, stored token, identifier, or unexpired timestamp alone is never authorization.
+
+## Executor Gateway interface
+
+The platform candidate exposes these bearer-authenticated HTTPS endpoints, separate from the MCP JSON-RPC endpoint:
+
+- POST /v1/executor/claim
+- POST /v1/executor/renew
+- POST /v1/executor/release
+- POST /v1/executor/state
+- POST /v1/executor/transition
+
+OpenClaw uses Authorization: Bearer oec1.<kid>.<secret>. The secret is unique per Executor and must be held only in the OpenClaw host secret store. The Gateway's OPENCLAW_EXECUTOR_CREDENTIALS config stores only a SHA-256 digest and a workerId mapping, with active, drain_only or revoked status. The shared MCP bearer is not an Executor credential. The Gateway keeps LEDGER_WORKER_ASSERTION_KEYS server-side and never returns a worker assertion to OpenClaw.
+
+The Gateway has no CORS, accepts bounded JSON only, rate-limits per worker, and fails closed if credential, Ledger binding, assertion keys or rate limiter are missing. A branch-only code guardrail currently limits leaseMs to 1,000–300,000 ms; the actual renewal cadence and safety margin remain staging-tuning work. No live credential has been provisioned and no deployed configuration has been changed.
+
+Executor transitions are deliberately restricted:
+- RUNNING -> VERIFYING, BLOCKED, FAILED, RETRY_WAIT.
+- VERIFYING -> BLOCKED, FAILED, RETRY_WAIT.
+- COMPLETED is not an Executor operation. Independent review remains mandatory.
+
+An ambiguous claim response is retried only by sending the exact same claim request with the same claimOperationId. It is not a new Task creation or a new logical claim.
 
 ## Lease and fencing lifecycle
 
