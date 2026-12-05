@@ -19,6 +19,7 @@
 - The service processes at most one Task concurrently per configured executor instance.
 - A successful execution transitions to `VERIFYING`, not `COMPLETED`. Only a separate independent reviewer/owner can approve completion.
 - A lost Lease, ambiguous Ledger response, or uncertain run outcome is preserved as `UNKNOWN`; never automatically re-run or mark success.
+- A task handed to `VERIFYING` keeps its Lease row until expiry; this prevents the Ledger candidate synchronizer from making it claimable again before independent review.
 - No merge, publish, package release, install, deployment, secret provisioning, Gateway configuration mutation, local machine change, or Production operation.
 
 ---
@@ -48,8 +49,7 @@ All endpoints require HTTPS and `Authorization: Bearer <executor-token>`; browse
 - `POST /executor/v1/claim`: `{ claimOperationId }` → Ledger claim result with Task, Lease generation, Lease expiry, Start Reservation ID, Permit JTI.
 - `POST /executor/v1/renew`: `{ taskId, leaseGeneration }` → renewed Lease or a fail-closed refusal.
 - `POST /executor/v1/start`: `{ taskId, leaseGeneration, expectedVersion }` → idempotent `SCHEDULED → RUNNING` transition.
-- `POST /executor/v1/verify`: `{ taskId, leaseGeneration, expectedVersion, runId, resultDigest, summary, outcome }` → idempotent `RUNNING → VERIFYING` on success or `RUNNING → BLOCKED` on failure, followed by Lease release.
-- `POST /executor/v1/release`: `{ taskId, leaseGeneration }` → Lease release; only the configured Executor may release its own Lease.
+- `POST /executor/v1/verify`: `{ taskId, leaseGeneration, expectedVersion, runId, resultDigest, summary, outcome }` → idempotent `RUNNING → VERIFYING` on success or `RUNNING → BLOCKED` on failure. The Ledger Lease is deliberately retained until expiry: releasing it would reinsert a VERIFYING task into the claim-candidate index.
 
 The Scheduler derives all scope from the credential registry, mints Ledger worker assertions internally, and never returns those assertions to OpenClaw.
 
