@@ -73,7 +73,7 @@ function makeFetch(options: {
           startReservationId: "reservation-001",
           executionPermitJti: "permit-001",
         },
-        leaseCurrent: options.stateLeaseCurrent ?? true,
+        leaseCurrent: stateReads <= 2 ? true : (options.stateLeaseCurrent ?? true),
       });
     }
     if (path.endsWith("/transition")) {
@@ -151,6 +151,7 @@ describe("tenant-scoped Platform Task Executor adapter", () => {
     const result = await session.run({} as Parameters<typeof agentCommandFromGatewayIngress>[1]);
     expect(result).toMatchObject({ answer: "result" });
     expect(agentCommandFromGatewayIngress).toHaveBeenCalledTimes(1);
+    expect(calls[0].body).not.toHaveProperty("workerId");
     expect(calls.map(call => call.path)).toEqual([
       "/v1/executor/claim",
       "/v1/executor/state",
