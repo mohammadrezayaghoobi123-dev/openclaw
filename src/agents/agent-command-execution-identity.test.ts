@@ -192,7 +192,7 @@ describe("Gateway agent command execution identity", () => {
       tenantId: "tenant-identity-1",
       projectId: "project-identity-1",
       principalId: "principal-identity-1",
-      action: "task.create",
+      action: "task.execute",
       resourceDigest: "a".repeat(64),
       taskDigest: "b".repeat(64),
       idempotencyKeyDigest: "c".repeat(64),
