@@ -470,23 +470,66 @@ export class PlatformTaskExecutorSession {
 
   private async transition(nextState: "VERIFYING" | "BLOCKED" | "FAILED" | "RETRY_WAIT", evidence: Record<string, unknown>): Promise<void> {
     this.assertSourceCurrent();
-    const result = await this.client.transition({
+    const input = {
       tenantId: this.claim.task.tenantId,
       projectId: this.claim.task.projectId,
       taskId: this.claim.task.taskId,
       leaseGeneration: this.claim.leaseGeneration,
       expectedVersion: this.task.version,
-      expectedState: "RUNNING",
+      expectedState: "RUNNING" as const,
       nextState,
       evidence,
-    });
-    if (!result.updated || result.task?.state !== nextState || result.task.version !== this.task.version + 1) {
-      throw new PlatformTaskExecutorError(result.reason ?? "EXECUTOR_TASK_TRANSITION_REJECTED");
+    };
+    let result: ExecutorTransitionReceipt | undefined;
+    try {
+      result = await this.client.transition(input);
+    } catch {
+      // A lost response is UNKNOWN. Reconcile the exact Task and Lease before retrying.
     }
-    if (nextState === "VERIFYING" || nextState === "BLOCKED" ||
-        nextState === "FAILED" || nextState === "RETRY_WAIT") {
-      this.handoff();
+
+    if (!result?.updated || result.task?.state !== nextState ||
+        result.task.version !== this.task.version + 1) {
+      let state: ExecutorStateReceipt;
+      try {
+        state = await this.client.state({
+          tenantId: this.claim.task.tenantId,
+          projectId: this.claim.task.projectId,
+          taskId: this.claim.task.taskId,
+        });
+      } catch {
+        this.markLost();
+        throw new PlatformTaskExecutorError("EXECUTOR_TRANSITION_OUTCOME_UNKNOWN");
+      }
+      if (
+        state.task.state === nextState &&
+        state.task.version === this.task.version + 1 &&
+        state.lease?.leaseGeneration === this.claim.leaseGeneration &&
+        !state.leaseCurrent
+      ) {
+        this.handoff();
+        return;
+      }
+      if (
+        state.task.state !== "RUNNING" ||
+        !state.leaseCurrent ||
+        state.lease?.leaseGeneration !== this.claim.leaseGeneration
+      ) {
+        this.markLost();
+        throw new PlatformTaskExecutorError("EXECUTOR_TRANSITION_OUTCOME_UNKNOWN");
+      }
+      try {
+        result = await this.client.transition(input);
+      } catch {
+        this.markLost();
+        throw new PlatformTaskExecutorError("EXECUTOR_TRANSITION_OUTCOME_UNKNOWN");
+      }
+      if (!result.updated || result.task?.state !== nextState ||
+          result.task.version !== this.task.version + 1) {
+        this.markLost();
+        throw new PlatformTaskExecutorError(result.reason ?? "EXECUTOR_TASK_TRANSITION_REJECTED");
+      }
     }
+    this.handoff();
   }
 
   private handoff(): void {
@@ -606,27 +649,58 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
     }
     task = state.task;
     if (task.state === "SCHEDULED") {
-      const started = await client.transition({
+      const startInput = {
         tenantId: options.tenantId,
         projectId: options.projectId,
         taskId: options.taskId,
         leaseGeneration: claim.leaseGeneration,
         expectedVersion: task.version,
-        expectedState: "SCHEDULED",
-        nextState: "RUNNING",
+        expectedState: "SCHEDULED" as const,
+        nextState: "RUNNING" as const,
         evidence: {},
-      });
-      if (!started.updated || started.task?.state !== "RUNNING") {
+      };
+      let started: ExecutorTransitionReceipt | undefined;
+      try { started = await client.transition(startInput); } catch {
+        // Reconcile the exact Task/Lease before deciding whether the start transition committed.
+      }
+      if (!started?.updated || started.task?.state !== "RUNNING" ||
+          started.task.version !== task.version + 1) {
         state = await client.state({
           tenantId: options.tenantId,
           projectId: options.projectId,
           taskId: options.taskId,
         });
         if (
-          !state.leaseCurrent ||
-          state.lease?.leaseGeneration !== claim.leaseGeneration ||
-          state.task.state !== "RUNNING"
+          state.task.state === "RUNNING" &&
+          state.leaseCurrent &&
+          state.lease?.leaseGeneration === claim.leaseGeneration
         ) {
+          task = state.task;
+        } else if (
+          state.task.state === "SCHEDULED" &&
+          state.leaseCurrent &&
+          state.lease?.leaseGeneration === claim.leaseGeneration
+        ) {
+          const retried = await client.transition(startInput);
+          if (!retried.updated || retried.task?.state !== "RUNNING" ||
+              retried.task.version !== task.version + 1) {
+            state = await client.state({
+              tenantId: options.tenantId,
+              projectId: options.projectId,
+              taskId: options.taskId,
+            });
+            if (
+              state.task.state !== "RUNNING" ||
+              !state.leaseCurrent ||
+              state.lease?.leaseGeneration !== claim.leaseGeneration
+            ) {
+              throw new PlatformTaskExecutorError("PLATFORM_TASK_START_TRANSITION_REJECTED");
+            }
+            task = state.task;
+          } else {
+            task = retried.task;
+          }
+        } else {
           throw new PlatformTaskExecutorError("PLATFORM_TASK_START_TRANSITION_REJECTED");
         }
       } else {
