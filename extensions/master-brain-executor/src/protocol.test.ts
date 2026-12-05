@@ -72,6 +72,9 @@ describe("Master Brain executor protocol", () => {
     expect(() => parseExecutorConfig(config({ endpoint: "http://executor.example.invalid" }), {
       MASTER_BRAIN_EXECUTOR_TOKEN: "x".repeat(43),
     })).toThrow(/HTTPS/);
+    expect(() => parseExecutorConfig(config({ endpoint: "https://executor.example.invalid/api" }), {
+      MASTER_BRAIN_EXECUTOR_TOKEN: "x".repeat(43),
+    })).toThrow(/origin-root/);
     expect(() => parseExecutorConfig(config(), {})).toThrow(/environment variable/);
   });
 
