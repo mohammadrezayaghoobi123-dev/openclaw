@@ -181,7 +181,11 @@ export class PlatformTaskExecutorClient {
     this.now = options.now ?? Date.now;
   }
 
-  private async request<T>(operation: string, body: Record<string, unknown>): Promise<T> {
+  private async request<T>(
+    operation: string,
+    body: Record<string, unknown>,
+    serializedBody = JSON.stringify(body),
+  ): Promise<T> {
     const url = new URL("/v1/executor/" + operation, this.endpoint);
     let response: Response;
     try {
@@ -192,13 +196,18 @@ export class PlatformTaskExecutorClient {
           "content-type": "application/json",
           accept: "application/json",
         },
-        body: JSON.stringify(body),
+        body: serializedBody,
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch {
       throw new PlatformTaskExecutorError("EXECUTOR_GATEWAY_UNAVAILABLE");
     }
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch {
+      throw new PlatformTaskExecutorError("EXECUTOR_GATEWAY_UNAVAILABLE");
+    }
     if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
       throw new PlatformTaskExecutorError("EXECUTOR_RESPONSE_TOO_LARGE", response.status);
     }
@@ -237,7 +246,25 @@ export class PlatformTaskExecutorClient {
       throw new PlatformTaskExecutorError("INVALID_CLAIM_SCOPE");
     }
     assertLeaseMs(input.leaseMs);
-    const result = await this.request<PlatformTaskExecutorClaim>("claim", input);
+    // Freeze the exact bytes so an ambiguous response can only replay the same idempotent Claim.
+    const serializedClaim = JSON.stringify(input);
+    let result: PlatformTaskExecutorClaim;
+    try {
+      result = await this.request<PlatformTaskExecutorClaim>("claim", input, serializedClaim);
+    } catch (error) {
+      if (!(error instanceof PlatformTaskExecutorError) || error.code !== "EXECUTOR_GATEWAY_UNAVAILABLE") {
+        throw error;
+      }
+      try {
+        result = await this.request<PlatformTaskExecutorClaim>("claim", input, serializedClaim);
+      } catch (retryError) {
+        if (retryError instanceof PlatformTaskExecutorError &&
+            retryError.code === "EXECUTOR_GATEWAY_UNAVAILABLE") {
+          throw new PlatformTaskExecutorError("EXECUTOR_CLAIM_OUTCOME_UNKNOWN");
+        }
+        throw retryError;
+      }
+    }
     if (
       result.claimed !== true ||
       result.workerId !== this.workerId ||
