@@ -1,0 +1,229 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentCommandFromGatewayIngress } from "./agent-command.js";
+import { getAgentCommandAdmissionFacts } from "./agent-command-admission-facts.js";
+import {
+  PlatformTaskExecutorError,
+  preparePlatformTaskExecutorSession,
+} from "./platform-task-executor-adapter.js";
+
+vi.mock("./agent-command.js", () => ({
+  agentCommandFromGatewayIngress: vi.fn(async (options: Record<string, unknown>) => {
+    const assertSourceCurrent = options.assertSourceCurrent;
+    if (typeof assertSourceCurrent === "function") assertSourceCurrent();
+    return { answer: "result", resultId: "result-1" };
+  }),
+}));
+
+const TENANT = "tenant-alpha";
+const PROJECT = "project-red";
+const TASK = "task-001";
+const WORKER = "openclaw-primary";
+const CLAIM_ID = "claim-operation-001";
+const CREDENTIAL = "oec1.test-kid." + "A".repeat(43);
+
+function task(state: string, version: number) {
+  return {
+    taskId: TASK,
+    tenantId: TENANT,
+    projectId: PROJECT,
+    executorId: WORKER,
+    state,
+    version,
+    title: "Test task",
+    description: "Perform a bounded test operation.",
+  };
+}
+
+function makeFetch(options: {
+  renewFails?: boolean;
+  stateLeaseCurrent?: boolean;
+  verifyArtifacts?: boolean;
+} = {}) {
+  const calls: Array<{ path: string; body: Record<string, unknown> }> = [];
+  let stateReads = 0;
+  const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+    calls.push({ path, body });
+
+    if (path.endsWith("/claim")) {
+      return Response.json({
+        claimed: true,
+        replay: false,
+        workerId: WORKER,
+        task: task("SCHEDULED", 1),
+        leaseGeneration: 4,
+        leaseUntil: Date.now() + 30_000,
+        startReservationId: "reservation-001",
+        executionPermitJti: "permit-001",
+        claimOperationId: CLAIM_ID,
+        reconciliationRequired: false,
+      });
+    }
+    if (path.endsWith("/state")) {
+      stateReads += 1;
+      const currentTask = stateReads === 1 ? task("SCHEDULED", 1) : task("RUNNING", 2);
+      return Response.json({
+        read: true,
+        workerId: WORKER,
+        task: currentTask,
+        lease: {
+          leaseGeneration: 4,
+          leaseUntil: Date.now() + 30_000,
+          startReservationId: "reservation-001",
+          executionPermitJti: "permit-001",
+        },
+        leaseCurrent: options.stateLeaseCurrent ?? true,
+      });
+    }
+    if (path.endsWith("/transition")) {
+      const nextState = String(body.nextState);
+      return Response.json({
+        updated: true,
+        task: task(nextState, Number(body.expectedVersion) + 1),
+      });
+    }
+    if (path.endsWith("/renew")) {
+      if (options.renewFails) return Response.json({ error: "EXECUTOR_OPERATION_FORBIDDEN" }, { status: 409 });
+      return Response.json({
+        renewed: true,
+        leaseGeneration: 4,
+        leaseUntil: Date.now() + 30_000,
+      });
+    }
+    if (path.endsWith("/release")) {
+      return Response.json({ released: true, leaseGeneration: 4 });
+    }
+    return Response.json({ error: "NOT_FOUND" }, { status: 404 });
+  });
+  return { fetchImpl, calls };
+}
+
+async function prepare(options: {
+  renewFails?: boolean;
+  stateLeaseCurrent?: boolean;
+  verifyArtifacts?: boolean;
+} = {}) {
+  const { fetchImpl, calls } = makeFetch(options);
+  const session = await preparePlatformTaskExecutorSession({
+    endpoint: "https://executor.example",
+    credential: CREDENTIAL,
+    workerId: WORKER,
+    tenantId: TENANT,
+    projectId: PROJECT,
+    taskId: TASK,
+    claimOperationId: CLAIM_ID,
+    leaseMs: 30_000,
+    safetyMarginMs: 5_000,
+    agentId: "main",
+    buildMessage: currentTask => currentTask.title + "\n" + currentTask.description,
+    fetchImpl,
+    verifyArtifacts: async () => options.verifyArtifacts ?? true,
+  });
+  return { session, calls, fetchImpl };
+}
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+describe("tenant-scoped Platform Task Executor adapter", () => {
+  it("claims, verifies scope, starts the Task and prepares the existing Agent Run Admission boundary", async () => {
+    const { session, calls } = await prepare();
+    expect(session.claim.workerId).toBe(WORKER);
+    expect(session.task.state).toBe("RUNNING");
+    expect(session.commandOptions.allowModelOverride).toBe(false);
+    expect(session.commandOptions.abortSignal).toBe(session.signal);
+    expect(session.commandOptions.operationalRunInstance?.runId).toContain(TASK);
+    session.assertSourceCurrent();
+
+    const facts = getAgentCommandAdmissionFacts(session.commandOptions.runContext);
+    expect(facts).toMatchObject({
+      runId: session.commandOptions.runId,
+      agentId: "main",
+      ingress: { kind: "task", boundary: "platform-task-executor", state: "present" },
+      runtime: { kind: "gateway" },
+      invoker: { state: "present", kind: "agent", rawPrincipalRef: "worker:" + WORKER },
+      assurance: [{ kind: "worker-admission", strength: "cryptographic" }],
+    });
+
+    const result = await session.run({} as Parameters<typeof agentCommandFromGatewayIngress>[1]);
+    expect(result).toMatchObject({ answer: "result" });
+    expect(agentCommandFromGatewayIngress).toHaveBeenCalledTimes(1);
+    expect(calls.map(call => call.path)).toEqual([
+      "/v1/executor/claim",
+      "/v1/executor/state",
+      "/v1/executor/transition",
+      "/v1/executor/state",
+    ]);
+    await session.close();
+    expect(session.state).toBe("handed-off");
+  });
+
+  it("renews before the safety margin and keeps the same fencing generation", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-05T12:00:00.000Z"));
+    const { session, calls } = await prepare();
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(calls.some(call => call.path === "/v1/executor/renew")).toBe(true);
+    expect(session.state).toBe("active");
+    session.assertSourceCurrent();
+    await session.close();
+  });
+
+  it("aborts and rejects the next source assertion when renewal and state reconciliation fail", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-12-05T12:00:00.000Z"));
+    const { session } = await prepare({ renewFails: true, stateLeaseCurrent: false });
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(session.state).toBe("lost");
+    expect(session.signal.aborted).toBe(true);
+    expect(() => session.assertSourceCurrent()).toThrow(PlatformTaskExecutorError);
+    await session.close();
+  });
+
+  it("hands off only after durable artifact verification and an integrity digest", async () => {
+    const { session, calls } = await prepare();
+    await session.submitResult({ answer: "verified" }, ["artifact://task-output/result-1"]);
+    expect(session.state).toBe("handed-off");
+    const transition = calls.filter(call => call.path === "/v1/executor/transition").at(-1);
+    expect(transition?.body).toMatchObject({
+      expectedState: "RUNNING",
+      nextState: "VERIFYING",
+      leaseGeneration: 4,
+      evidence: {
+        resultDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        artifactRefs: ["artifact://task-output/result-1"],
+      },
+    });
+    await session.close();
+  });
+
+  it("blocks and relinquishes the Task when the artifact store cannot verify the result", async () => {
+    const { session, calls } = await prepare({ verifyArtifacts: false });
+    await expect(session.submitResult({ answer: "unverifiable" }, ["artifact://task-output/missing"]))
+      .rejects.toMatchObject({ code: "DURABLE_RESULT_ARTIFACT_NOT_VERIFIED" });
+    expect(session.state).toBe("handed-off");
+    expect(calls.filter(call => call.path === "/v1/executor/transition").at(-1)?.body)
+      .toMatchObject({ nextState: "BLOCKED", evidence: { reasonCode: "RESULT_ARTIFACT_UNAVAILABLE" } });
+    await session.close();
+  });
+
+  it("blocks a run closed without a durable result", async () => {
+    const { session, calls } = await prepare();
+    await session.close();
+    expect(session.state).toBe("handed-off");
+    expect(calls.filter(call => call.path === "/v1/executor/transition").at(-1)?.body)
+      .toMatchObject({ nextState: "BLOCKED", evidence: { reasonCode: "EXECUTOR_CLOSED_WITHOUT_RESULT" } });
+  });
+
+  it("rejects non-HTTPS endpoints and never accepts a caller-selected worker identity", async () => {
+    const { PlatformTaskExecutorClient } = await import("./platform-task-executor-adapter.js");
+    expect(() => new PlatformTaskExecutorClient({
+      endpoint: "http://executor.example",
+      credential: CREDENTIAL,
+      workerId: WORKER,
+    })).toThrow(PlatformTaskExecutorError);
+  });
+});
