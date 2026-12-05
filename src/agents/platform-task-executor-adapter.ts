@@ -1,0 +1,698 @@
+import { createHash, randomUUID } from "node:crypto";
+import { agentCommandFromGatewayIngress } from "./agent-command.js";
+import { attachAgentCommandAdmissionFacts } from "./agent-command-admission-facts.js";
+import { createOperationalRunInstanceRef } from "./operational-run-instance.js";
+import type { AgentCommandGatewayIngressOpts } from "./command/types.js";
+
+const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/;
+const CREDENTIAL = /^oec1\.[A-Za-z0-9._-]{1,32}\.[A-Za-z0-9_-]{43,86}$/;
+const SHA256 = /^[a-f0-9]{64}$/;
+const MIN_LEASE_MS = 1_000;
+const MAX_LEASE_MS = 300_000;
+const MAX_RESPONSE_BYTES = 256 * 1024;
+const MAX_RESULT_BYTES = 1024 * 1024;
+
+export type PlatformTaskExecutorTask = Readonly<{
+  taskId: string;
+  tenantId: string;
+  projectId: string;
+  state: string;
+  version: number;
+  executorId?: string;
+  assignedAgentId?: string;
+  title?: string;
+  description?: string;
+  [key: string]: unknown;
+}>;
+
+export type PlatformTaskExecutorClaim = Readonly<{
+  claimed: true;
+  replay: boolean;
+  workerId: string;
+  task: PlatformTaskExecutorTask;
+  leaseGeneration: number;
+  leaseUntil: number;
+  startReservationId: string;
+  executionPermitJti: string;
+  claimOperationId: string;
+  reconciliationRequired: false;
+}>;
+
+type ExecutorStateReceipt = {
+  read: true;
+  workerId: string;
+  task: PlatformTaskExecutorTask;
+  lease: {
+    leaseGeneration: number;
+    leaseUntil: number;
+    startReservationId: string;
+    executionPermitJti: string;
+  } | null;
+  leaseCurrent: boolean;
+};
+
+type ExecutorTransitionReceipt = {
+  updated: boolean;
+  reason?: string;
+  task?: PlatformTaskExecutorTask;
+};
+
+export class PlatformTaskExecutorError extends Error {
+  readonly code: string;
+  readonly status?: number;
+
+  constructor(code: string, status?: number) {
+    super(code);
+    this.name = "PlatformTaskExecutorError";
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function validIdentifier(value: unknown): value is string {
+  return typeof value === "string" && IDENTIFIER.test(value);
+}
+
+function assertLeaseMs(value: number): void {
+  if (!Number.isSafeInteger(value) || value < MIN_LEASE_MS || value > MAX_LEASE_MS) {
+    throw new PlatformTaskExecutorError("INVALID_LEASE_DURATION");
+  }
+}
+
+function stableJson(value: unknown, ancestors = new WeakSet<object>()): string {
+  if (value === null || typeof value === "string" || typeof value === "boolean") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) throw new PlatformTaskExecutorError("RESULT_NOT_CANONICAL");
+    return JSON.stringify(value);
+  }
+  if (typeof value !== "object") {
+    throw new PlatformTaskExecutorError("RESULT_NOT_CANONICAL");
+  }
+  if (ancestors.has(value)) throw new PlatformTaskExecutorError("RESULT_NOT_CANONICAL");
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return "[" + value.map(item => stableJson(item, ancestors)).join(",") + "]";
+    }
+    const prototype = Object.getPrototypeOf(value);
+    if (prototype !== Object.prototype && prototype !== null) {
+      throw new PlatformTaskExecutorError("RESULT_NOT_CANONICAL");
+    }
+    const keys = Object.keys(value).sort();
+    return "{" + keys.map(key => JSON.stringify(key) + ":" + stableJson(
+      (value as Record<string, unknown>)[key],
+      ancestors,
+    )).join(",") + "}";
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function assertTaskIdentity(
+  task: PlatformTaskExecutorTask,
+  expected: { taskId: string; tenantId: string; projectId: string; workerId: string },
+): void {
+  const executorId = task.executorId ?? task.assignedAgentId;
+  if (
+    task.taskId !== expected.taskId ||
+    task.tenantId !== expected.tenantId ||
+    task.projectId !== expected.projectId ||
+    executorId !== expected.workerId ||
+    !Number.isSafeInteger(task.version) ||
+    task.version < 1
+  ) {
+    throw new PlatformTaskExecutorError("TASK_SCOPE_OR_ASSIGNEE_MISMATCH");
+  }
+}
+
+export type PlatformTaskExecutorClientOptions = {
+  endpoint: string;
+  credential: string;
+  workerId: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+  now?: () => number;
+};
+
+export class PlatformTaskExecutorClient {
+  private readonly endpoint: URL;
+  private readonly credential: string;
+  private readonly workerId: string;
+  private readonly fetchImpl: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly now: () => number;
+
+  constructor(options: PlatformTaskExecutorClientOptions) {
+    const endpoint = new URL(options.endpoint);
+    if (
+      endpoint.protocol !== "https:" ||
+      endpoint.username ||
+      endpoint.password ||
+      endpoint.search ||
+      endpoint.hash
+    ) {
+      throw new PlatformTaskExecutorError("HTTPS_EXECUTOR_ENDPOINT_REQUIRED");
+    }
+    if (!CREDENTIAL.test(options.credential)) {
+      throw new PlatformTaskExecutorError("INVALID_EXECUTOR_CREDENTIAL");
+    }
+    if (!validIdentifier(options.workerId)) {
+      throw new PlatformTaskExecutorError("INVALID_EXECUTOR_WORKER_ID");
+    }
+    const timeoutMs = options.timeoutMs ?? 10_000;
+    if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60_000) {
+      throw new PlatformTaskExecutorError("INVALID_EXECUTOR_TIMEOUT");
+    }
+    this.endpoint = endpoint;
+    this.credential = options.credential;
+    this.workerId = options.workerId;
+    this.fetchImpl = options.fetchImpl ?? fetch;
+    this.timeoutMs = timeoutMs;
+    this.now = options.now ?? Date.now;
+  }
+
+  private async request<T>(operation: string, body: Record<string, unknown>): Promise<T> {
+    const url = new URL("/v1/executor/" + operation, this.endpoint);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, {
+        method: "POST",
+        headers: {
+          authorization: "Bearer " + this.credential,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(this.timeoutMs),
+      });
+    } catch {
+      throw new PlatformTaskExecutorError("EXECUTOR_GATEWAY_UNAVAILABLE");
+    }
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > MAX_RESPONSE_BYTES) {
+      throw new PlatformTaskExecutorError("EXECUTOR_RESPONSE_TOO_LARGE", response.status);
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(text);
+    } catch {
+      throw new PlatformTaskExecutorError("EXECUTOR_RESPONSE_INVALID", response.status);
+    }
+    if (!response.ok) {
+      const code = payload && typeof payload === "object" && "error" in payload &&
+        typeof payload.error === "string"
+        ? payload.error
+        : "EXECUTOR_GATEWAY_REJECTED";
+      throw new PlatformTaskExecutorError(code, response.status);
+    }
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      throw new PlatformTaskExecutorError("EXECUTOR_RESPONSE_INVALID", response.status);
+    }
+    return payload as T;
+  }
+
+  async claim(input: {
+    tenantId: string;
+    projectId: string;
+    taskId: string;
+    claimOperationId: string;
+    leaseMs: number;
+  }): Promise<PlatformTaskExecutorClaim> {
+    if (
+      !validIdentifier(input.tenantId) ||
+      !validIdentifier(input.projectId) ||
+      !validIdentifier(input.taskId) ||
+      !validIdentifier(input.claimOperationId)
+    ) {
+      throw new PlatformTaskExecutorError("INVALID_CLAIM_SCOPE");
+    }
+    assertLeaseMs(input.leaseMs);
+    const result = await this.request<PlatformTaskExecutorClaim>("claim", input);
+    if (
+      result.claimed !== true ||
+      result.workerId !== this.workerId ||
+      result.claimOperationId !== input.claimOperationId ||
+      result.reconciliationRequired !== false ||
+      typeof result.replay !== "boolean" ||
+      !Number.isSafeInteger(result.leaseGeneration) ||
+      result.leaseGeneration < 1 ||
+      !Number.isSafeInteger(result.leaseUntil) ||
+      result.leaseUntil <= this.now() ||
+      !validIdentifier(result.startReservationId) ||
+      !validIdentifier(result.executionPermitJti)
+    ) {
+      throw new PlatformTaskExecutorError("EXECUTOR_CLAIM_RECEIPT_INVALID");
+    }
+    assertTaskIdentity(result.task, { ...input, workerId: this.workerId });
+    if (!["SCHEDULED", "RUNNING"].includes(result.task.state)) {
+      throw new PlatformTaskExecutorError("TASK_NOT_EXECUTABLE");
+    }
+    if (result.task.state === "RUNNING" && !result.replay) {
+      throw new PlatformTaskExecutorError("TASK_REQUIRES_RECONCILIATION");
+    }
+    return result;
+  }
+
+  async state(scope: { tenantId: string; projectId: string; taskId: string }): Promise<ExecutorStateReceipt> {
+    const result = await this.request<ExecutorStateReceipt>("state", scope);
+    if (
+      result.read !== true ||
+      result.workerId !== this.workerId ||
+      !result.task ||
+      !result.lease ||
+      !Number.isSafeInteger(result.lease.leaseGeneration) ||
+      !Number.isSafeInteger(result.lease.leaseUntil)
+    ) {
+      throw new PlatformTaskExecutorError("EXECUTOR_STATE_RECEIPT_INVALID");
+    }
+    assertTaskIdentity(result.task, { ...scope, workerId: this.workerId });
+    return result;
+  }
+
+  async renew(input: {
+    tenantId: string;
+    projectId: string;
+    taskId: string;
+    leaseGeneration: number;
+    leaseMs: number;
+  }): Promise<{ renewed: true; leaseGeneration: number; leaseUntil: number }> {
+    assertLeaseMs(input.leaseMs);
+    if (!Number.isSafeInteger(input.leaseGeneration) || input.leaseGeneration < 1) {
+      throw new PlatformTaskExecutorError("INVALID_LEASE_GENERATION");
+    }
+    const result = await this.request<{ renewed: boolean; leaseGeneration: number; leaseUntil: number }>(
+      "renew",
+      input,
+    );
+    if (
+      result.renewed !== true ||
+      result.leaseGeneration !== input.leaseGeneration ||
+      !Number.isSafeInteger(result.leaseUntil) ||
+      result.leaseUntil <= this.now()
+    ) {
+      throw new PlatformTaskExecutorError("EXECUTOR_LEASE_RENEWAL_REJECTED");
+    }
+    return result as { renewed: true; leaseGeneration: number; leaseUntil: number };
+  }
+
+  async release(input: {
+    tenantId: string;
+    projectId: string;
+    taskId: string;
+    leaseGeneration: number;
+  }): Promise<{ released: boolean; leaseGeneration: number }> {
+    return this.request("release", input);
+  }
+
+  async transition(input: {
+    tenantId: string;
+    projectId: string;
+    taskId: string;
+    leaseGeneration: number;
+    expectedVersion: number;
+    expectedState: "SCHEDULED" | "RUNNING";
+    nextState: "RUNNING" | "VERIFYING" | "BLOCKED" | "FAILED" | "RETRY_WAIT";
+    evidence: Record<string, unknown>;
+  }): Promise<ExecutorTransitionReceipt> {
+    return this.request("transition", input);
+  }
+}
+
+type TimerHandle = ReturnType<typeof setTimeout>;
+type TimerApi = {
+  setTimeout: (callback: () => void, delayMs: number) => TimerHandle;
+  clearTimeout: (handle: TimerHandle) => void;
+};
+
+export type PlatformTaskExecutorSessionOptions = {
+  endpoint: string;
+  credential: string;
+  workerId: string;
+  tenantId: string;
+  projectId: string;
+  taskId: string;
+  claimOperationId: string;
+  leaseMs: number;
+  safetyMarginMs: number;
+  agentId: string;
+  buildMessage: (task: PlatformTaskExecutorTask) => string;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  timers?: TimerApi;
+};
+
+export class PlatformTaskExecutorSession {
+  readonly task: PlatformTaskExecutorTask;
+  readonly claim: PlatformTaskExecutorClaim;
+  readonly commandOptions: AgentCommandGatewayIngressOpts;
+  readonly signal: AbortSignal;
+  private readonly client: PlatformTaskExecutorClient;
+  private readonly controller = new AbortController();
+  private readonly now: () => number;
+  private readonly timers: TimerApi;
+  private readonly safetyMarginMs: number;
+  private leaseUntil: number;
+  private stateValue: "active" | "handed-off" | "lost" | "closed" = "active";
+  private timer?: TimerHandle;
+  private renewing?: Promise<void>;
+
+  constructor(options: {
+    client: PlatformTaskExecutorClient;
+    claim: PlatformTaskExecutorClaim;
+    task: PlatformTaskExecutorTask;
+    leaseUntil: number;
+    safetyMarginMs: number;
+    now: () => number;
+    timers: TimerApi;
+    commandOptions: AgentCommandGatewayIngressOpts;
+  }) {
+    this.client = options.client;
+    this.claim = options.claim;
+    this.task = options.task;
+    this.leaseUntil = options.leaseUntil;
+    this.safetyMarginMs = options.safetyMarginMs;
+    this.now = options.now;
+    this.timers = options.timers;
+    this.commandOptions = options.commandOptions;
+    this.signal = this.controller.signal;
+  }
+
+  get state(): "active" | "handed-off" | "lost" | "closed" {
+    return this.stateValue;
+  }
+
+  assertSourceCurrent = (): void => {
+    if (
+      this.stateValue !== "active" ||
+      this.signal.aborted ||
+      this.now() >= this.leaseUntil - this.safetyMarginMs
+    ) {
+      this.markLost();
+      throw new PlatformTaskExecutorError("PLATFORM_TASK_LEASE_NOT_CURRENT");
+    }
+  };
+
+  startRenewal(): void {
+    this.assertSourceCurrent();
+    this.scheduleRenewal();
+  }
+
+  private scheduleRenewal(): void {
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    if (this.stateValue !== "active") return;
+    const delay = Math.max(0, this.leaseUntil - this.now() - this.safetyMarginMs);
+    this.timer = this.timers.setTimeout(() => {
+      void this.renewLease();
+    }, delay);
+  }
+
+  async renewLease(): Promise<void> {
+    if (this.stateValue !== "active") return;
+    if (this.renewing) return this.renewing;
+    this.renewing = (async () => {
+      try {
+        const renewed = await this.client.renew({
+          tenantId: this.claim.task.tenantId,
+          projectId: this.claim.task.projectId,
+          taskId: this.claim.task.taskId,
+          leaseGeneration: this.claim.leaseGeneration,
+          leaseMs: Math.max(MIN_LEASE_MS, this.leaseUntil - this.now()),
+        });
+        if (renewed.leaseUntil <= this.now() + this.safetyMarginMs) {
+          throw new PlatformTaskExecutorError("EXECUTOR_LEASE_RENEWAL_TOO_SHORT");
+        }
+        this.leaseUntil = renewed.leaseUntil;
+        this.scheduleRenewal();
+      } catch {
+        try {
+          const state = await this.client.state({
+            tenantId: this.claim.task.tenantId,
+            projectId: this.claim.task.projectId,
+            taskId: this.claim.task.taskId,
+          });
+          if (
+            state.leaseCurrent &&
+            state.lease?.leaseGeneration === this.claim.leaseGeneration &&
+            state.lease.leaseUntil > this.now() + this.safetyMarginMs &&
+            state.task.state === "RUNNING"
+          ) {
+            this.leaseUntil = state.lease.leaseUntil;
+            this.scheduleRenewal();
+            return;
+          }
+        } catch {
+          // UNKNOWN remains fail-closed; do not extend local authority.
+        }
+        this.markLost();
+      } finally {
+        this.renewing = undefined;
+      }
+    })();
+    return this.renewing;
+  }
+
+  private markLost(): void {
+    if (this.stateValue !== "active") return;
+    this.stateValue = "lost";
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_LEASE_LOST"));
+  }
+
+  private async transition(nextState: "VERIFYING" | "BLOCKED" | "FAILED" | "RETRY_WAIT", evidence: Record<string, unknown>): Promise<void> {
+    this.assertSourceCurrent();
+    const result = await this.client.transition({
+      tenantId: this.claim.task.tenantId,
+      projectId: this.claim.task.projectId,
+      taskId: this.claim.task.taskId,
+      leaseGeneration: this.claim.leaseGeneration,
+      expectedVersion: this.task.version,
+      expectedState: "RUNNING",
+      nextState,
+      evidence,
+    });
+    if (!result.updated || result.task?.state !== nextState) {
+      throw new PlatformTaskExecutorError(result.reason ?? "EXECUTOR_TASK_TRANSITION_REJECTED");
+    }
+    if (nextState === "VERIFYING" || nextState === "BLOCKED" ||
+        nextState === "FAILED" || nextState === "RETRY_WAIT") {
+      this.handoff();
+    }
+  }
+
+  private handoff(): void {
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+    this.stateValue = "handed-off";
+    this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_HANDOFF"));
+  }
+
+  async submitResult(result: unknown, artifactRefs: string[]): Promise<void> {
+    if (!Array.isArray(artifactRefs) || artifactRefs.length < 1 || artifactRefs.length > 32 ||
+        artifactRefs.some(ref => typeof ref !== "string" ||
+          !/^(?:artifact:\/\/|sha256:)[A-Za-z0-9._:/-]{1,256}$/.test(ref))) {
+      throw new PlatformTaskExecutorError("DURABLE_RESULT_ARTIFACT_REQUIRED");
+    }
+    const encoded = stableJson(result);
+    if (Buffer.byteLength(encoded, "utf8") > MAX_RESULT_BYTES) {
+      throw new PlatformTaskExecutorError("RESULT_EXCEEDS_HASHING_LIMIT");
+    }
+    const resultDigest = createHash("sha256").update(encoded).digest("hex");
+    await this.transition("VERIFYING", { resultDigest, artifactRefs });
+  }
+
+  async markBlocked(reasonCode: string): Promise<void> {
+    if (!validIdentifier(reasonCode)) throw new PlatformTaskExecutorError("INVALID_EXECUTOR_REASON_CODE");
+    await this.transition("BLOCKED", { reasonCode });
+  }
+
+  async run(
+    runtime: Parameters<typeof agentCommandFromGatewayIngress>[1],
+    deps?: Parameters<typeof agentCommandFromGatewayIngress>[2],
+  ): Promise<Awaited<ReturnType<typeof agentCommandFromGatewayIngress>>> {
+    this.assertSourceCurrent();
+    const result = await agentCommandFromGatewayIngress(this.commandOptions, runtime, deps);
+    this.assertSourceCurrent();
+    return result;
+  }
+
+  async close(): Promise<void> {
+    if (this.stateValue === "closed" || this.stateValue === "handed-off") return;
+    if (this.timer) this.timers.clearTimeout(this.timer);
+    this.timer = undefined;
+    if (this.stateValue === "active") {
+      try {
+        await this.transition("BLOCKED", { reasonCode: "EXECUTOR_CLOSED_WITHOUT_RESULT" });
+      } catch {
+        this.markLost();
+      }
+    }
+    if (this.stateValue === "active" || this.stateValue === "lost") {
+      this.stateValue = "closed";
+      this.controller.abort(new PlatformTaskExecutorError("PLATFORM_TASK_SESSION_CLOSED"));
+      if (this.stateValue === "closed" && this.claim.leaseGeneration > 0) {
+        try {
+          await this.client.release({
+            tenantId: this.claim.task.tenantId,
+            projectId: this.claim.task.projectId,
+            taskId: this.claim.task.taskId,
+            leaseGeneration: this.claim.leaseGeneration,
+          });
+        } catch {
+          // The Ledger Lease expires independently; do not claim a successful release.
+        }
+      }
+    }
+  }
+}
+
+export async function preparePlatformTaskExecutorSession(options: PlatformTaskExecutorSessionOptions): Promise<PlatformTaskExecutorSession> {
+  const now = options.now ?? Date.now;
+  const timers = options.timers ?? { setTimeout, clearTimeout };
+  assertLeaseMs(options.leaseMs);
+  if (!Number.isSafeInteger(options.safetyMarginMs) ||
+      options.safetyMarginMs < 100 ||
+      options.safetyMarginMs >= options.leaseMs) {
+    throw new PlatformTaskExecutorError("INVALID_LEASE_SAFETY_MARGIN");
+  }
+  if (!validIdentifier(options.agentId) || !validIdentifier(options.workerId) ||
+      !validIdentifier(options.tenantId) || !validIdentifier(options.projectId) ||
+      !validIdentifier(options.taskId) || !validIdentifier(options.claimOperationId)) {
+    throw new PlatformTaskExecutorError("INVALID_PLATFORM_TASK_SESSION_SCOPE");
+  }
+
+  const client = new PlatformTaskExecutorClient({
+    endpoint: options.endpoint,
+    credential: options.credential,
+    workerId: options.workerId,
+    fetchImpl: options.fetchImpl,
+    now,
+  });
+  const claim = await client.claim({
+    tenantId: options.tenantId,
+    projectId: options.projectId,
+    taskId: options.taskId,
+    claimOperationId: options.claimOperationId,
+    leaseMs: options.leaseMs,
+  });
+
+  let task = claim.task;
+  try {
+    let state = await client.state({
+      tenantId: options.tenantId,
+      projectId: options.projectId,
+      taskId: options.taskId,
+    });
+    if (
+      !state.leaseCurrent ||
+      state.lease?.leaseGeneration !== claim.leaseGeneration ||
+      state.lease.leaseUntil <= now()
+    ) {
+      throw new PlatformTaskExecutorError("PLATFORM_TASK_LEASE_NOT_CURRENT");
+    }
+    task = state.task;
+    if (task.state === "SCHEDULED") {
+      const started = await client.transition({
+        tenantId: options.tenantId,
+        projectId: options.projectId,
+        taskId: options.taskId,
+        leaseGeneration: claim.leaseGeneration,
+        expectedVersion: task.version,
+        expectedState: "SCHEDULED",
+        nextState: "RUNNING",
+        evidence: {},
+      });
+      if (!started.updated || started.task?.state !== "RUNNING") {
+        state = await client.state({
+          tenantId: options.tenantId,
+          projectId: options.projectId,
+          taskId: options.taskId,
+        });
+        if (
+          !state.leaseCurrent ||
+          state.lease?.leaseGeneration !== claim.leaseGeneration ||
+          state.task.state !== "RUNNING"
+        ) {
+          throw new PlatformTaskExecutorError("PLATFORM_TASK_START_TRANSITION_REJECTED");
+        }
+      } else {
+        task = started.task;
+      }
+    } else if (task.state !== "RUNNING" || !claim.replay) {
+      throw new PlatformTaskExecutorError("TASK_REQUIRES_RECONCILIATION");
+    }
+
+    state = await client.state({
+      tenantId: options.tenantId,
+      projectId: options.projectId,
+      taskId: options.taskId,
+    });
+    if (
+      !state.leaseCurrent ||
+      state.lease?.leaseGeneration !== claim.leaseGeneration ||
+      state.task.state !== "RUNNING" ||
+      state.lease.leaseUntil <= now()
+    ) {
+      throw new PlatformTaskExecutorError("PLATFORM_TASK_LEASE_NOT_CURRENT");
+    }
+    task = state.task;
+
+    const runId = "platform-task:" + options.taskId + ":" + claim.leaseGeneration + ":" + randomUUID();
+    const runContext = {} as NonNullable<AgentCommandGatewayIngressOpts["runContext"]>;
+    attachAgentCommandAdmissionFacts(runContext, {
+      runId,
+      agentId: options.agentId,
+      ingress: { kind: "task", boundary: "platform-task-executor", state: "present" },
+      runtime: { kind: "gateway" },
+      invoker: { state: "present", kind: "agent", rawPrincipalRef: "worker:" + options.workerId },
+      applicableGrants: [],
+      assurance: [{
+        kind: "worker-admission",
+        rawEvidenceRef: "ledger-start-reservation:" + claim.startReservationId,
+        strength: "cryptographic",
+      }],
+    });
+    const message = options.buildMessage(task);
+    if (typeof message !== "string" || message.length < 1 || message.length > 64_000) {
+      throw new PlatformTaskExecutorError("INVALID_PLATFORM_TASK_MESSAGE");
+    }
+
+    const session = new PlatformTaskExecutorSession({
+      client,
+      claim,
+      task,
+      leaseUntil: state.lease.leaseUntil,
+      safetyMarginMs: options.safetyMarginMs,
+      now,
+      timers,
+      commandOptions: {
+        message,
+        agentId: options.agentId,
+        runId,
+        allowModelOverride: false,
+        operationalRunInstance: createOperationalRunInstanceRef(runId),
+        assertSourceCurrent: () => {
+          session.assertSourceCurrent();
+        },
+        abortSignal: undefined,
+        runContext,
+      },
+    });
+    session.startRenewal();
+    return session;
+  } catch (error) {
+    try {
+      await client.release({
+        tenantId: options.tenantId,
+        projectId: options.projectId,
+        taskId: options.taskId,
+        leaseGeneration: claim.leaseGeneration,
+      });
+    } catch {
+      // A failed release remains UNKNOWN; the Lease expires under Ledger control.
+    }
+    throw error;
+  }
+}
