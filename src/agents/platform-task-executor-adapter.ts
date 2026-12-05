@@ -480,7 +480,7 @@ export class PlatformTaskExecutorSession {
       nextState,
       evidence,
     });
-    if (!result.updated || result.task?.state !== nextState) {
+    if (!result.updated || result.task?.state !== nextState || result.task.version !== this.task.version + 1) {
       throw new PlatformTaskExecutorError(result.reason ?? "EXECUTOR_TASK_TRANSITION_REJECTED");
     }
     if (nextState === "VERIFYING" || nextState === "BLOCKED" ||
@@ -509,7 +509,10 @@ export class PlatformTaskExecutorSession {
     const resultDigest = createHash("sha256").update(encoded).digest("hex");
     let verified = false;
     try { verified = await this.verifyArtifacts(artifactRefs, resultDigest, this.task); } catch {}
-    if (!verified) throw new PlatformTaskExecutorError("DURABLE_RESULT_ARTIFACT_NOT_VERIFIED");
+    if (!verified) {
+      try { await this.markBlocked("RESULT_ARTIFACT_UNAVAILABLE"); } catch { this.markLost(); }
+      throw new PlatformTaskExecutorError("DURABLE_RESULT_ARTIFACT_NOT_VERIFIED");
+    }
     await this.transition("VERIFYING", { resultDigest, artifactRefs });
   }
 
@@ -523,9 +526,14 @@ export class PlatformTaskExecutorSession {
     deps?: Parameters<typeof agentCommandFromGatewayIngress>[2],
   ): Promise<Awaited<ReturnType<typeof agentCommandFromGatewayIngress>>> {
     this.assertSourceCurrent();
-    const result = await agentCommandFromGatewayIngress(this.commandOptions, runtime, deps);
-    this.assertSourceCurrent();
-    return result;
+    try {
+      const result = await agentCommandFromGatewayIngress(this.commandOptions, runtime, deps);
+      this.assertSourceCurrent();
+      return result;
+    } catch (error) {
+      await this.close();
+      throw error;
+    }
   }
 
   async close(): Promise<void> {
@@ -557,6 +565,9 @@ export async function preparePlatformTaskExecutorSession(options: PlatformTaskEx
       options.safetyMarginMs < 100 ||
       options.safetyMarginMs >= options.leaseMs) {
     throw new PlatformTaskExecutorError("INVALID_LEASE_SAFETY_MARGIN");
+  }
+  if (typeof options.verifyArtifacts !== "function" || typeof options.buildMessage !== "function") {
+    throw new PlatformTaskExecutorError("PLATFORM_TASK_ARTIFACT_AND_MESSAGE_ADAPTERS_REQUIRED");
   }
   if (!validIdentifier(options.agentId) || !validIdentifier(options.workerId) ||
       !validIdentifier(options.tenantId) || !validIdentifier(options.projectId) ||
